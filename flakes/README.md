@@ -79,10 +79,17 @@ and test one).
   that starts the app. Its shared prelude checks the contract, lays the settings over the
   manifest's defaults, and refuses to start (exit status 78, one line) when something is the
   operator's to correct.
-- **Versions** in the catalogue are written by hand, because the file is pure, and checked:
+- **Versions** in the catalogue decide whether mailroom offers "Update". For multichat and
+  chat-cards the catalogue computes `<upstream version>+<7 characters of the locked
+  revision>` by itself: it reads the revision from `flake.lock` as text, which keeps the file
+  pure and moves the version with every `nix flake update multichat` (or `chat-cards`). The
+  upstream version, and cobblemon-overlay's counter, are written by hand:
   `checks.<system>.mailroom-plugins-catalogue` fails with the line to write when one no
-  longer matches what the package is built from. After `nix flake update multichat` (or
-  `chat-cards`), and after a change to `cobblemon-overlay/app/src`, run it.
+  longer matches what the package is built from. Run it after a flake update of either input
+  and after a change to `cobblemon-overlay/app/src`.
+- **An overlay's `name` is its identity in OBS.** Renaming one in a later version deletes the
+  operator's layout for it; the same check holds the names against
+  `mailroom-plugins/tests/released-overlays.json`.
 
 ```sh
 nix eval --json .#.mailroomPlugins | jq '.plugins | keys'

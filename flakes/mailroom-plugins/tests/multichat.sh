@@ -3,8 +3,11 @@
 # the settings.json it renders (form fields, the free-form `config` merged
 # over them with every secret-bearing key dropped), secrets as environment
 # variables that exist only when the secret is set, state written through the
-# symlinked state directory, and the Twitch refresh-token seed, through the
-# same cases as the `twitch-seed` check of multichat's own flake.
+# symlinked state directory, the refusal of an EventSub that is only partly
+# configured, the Twitch refresh-token seed, through the same cases as the
+# `twitch-seed` check of multichat's own flake, and two things the manifest's
+# texts promise: which fields a first install sees, and that a key set with
+# `multichat set-youtube-key` outranks the secret.
 #
 #   multichat.sh <plugin store path>
 #
@@ -19,8 +22,22 @@ source "$here/contract.sh"
 contract_init "$@"
 
 rendered() { jq -e "$@" "$RUNTIME/settings.json" >/dev/null || fail "settings.json is not as expected: $*"; }
+status() { curl --silent --fail "$BASE/api/status" | jq -e "$@" >/dev/null || fail "/api/status is not as expected: $*"; }
 has_env() { [ "$(contract_env "$1" || true)" = "$2" ] || fail "the server's $1 is not what the contract says"; }
 no_env() { ! contract_env "$1" >/dev/null || fail "the server has $1 in its environment"; }
+
+# ---- the first view ----
+# mailroom's dashboard folds away what the manifest marks `advanced`. What is
+# left is what a first install needs: the channels, the three EventSub fields
+# and the three secrets that go with them. The pairing tokens, the control
+# access and the free-form JSON are for a particular set-up.
+jq -e '
+  [.settings[] | select(.advanced | not) | .key]
+    == ["twitchChannels", "youtubeChannels", "twitchClientId", "twitchLogin", "twitchBroadcasterId"]
+  and [.secrets[] | select(.advanced | not) | .key]
+    == ["youtube-api-key", "twitch-client-secret", "twitch-refresh-token"]' "$MANIFEST" >/dev/null \
+  || fail "the fields that are not advanced are not the ones a first install needs"
+say "ok   multichat: the first view holds the channels, the EventSub fields and their secrets"
 
 SECRET_VARS=(
   YOUTUBE_API_KEY:youtube-api-key
@@ -60,6 +77,7 @@ contract_settings '
   .twitchChannels = [" ExampleChannel ", ""]
   | .youtubeChannels = ["@examplehandle", " UCexample ", ""]
   | .controlAccess = "any"
+  | .twitchClientId = "client-id" | .twitchLogin = "formlogin" | .twitchBroadcasterId = "42"
   | .config = $config[0]' --slurpfile config "$here/fixtures/multichat-config.json"
 for pair in "${SECRET_VARS[@]}"; do contract_secret "${pair#*:}" "value-of-${pair#*:}"; done
 contract_start
@@ -70,7 +88,7 @@ for pair in "${SECRET_VARS[@]}"; do has_env "${pair%%:*}" "value-of-${pair#*:}";
 rendered --argjson port "$CONTRACT_PORT" '
   .server == {host: "127.0.0.1", port: $port, controlAccess: "lan"}
   and .twitch.channels == ["ExampleChannel"]
-  and .twitch.eventsub == {channels: [{login: "examplechannel", broadcasterId: "42"}]}
+  and .twitch.eventsub == {clientId: "client-id", channels: [{login: "examplechannel", broadcasterId: "42"}]}
   and .youtube == {channels: [{handle: "@examplehandle"}, {channelId: "UCexample"}], dailyQuota: 8000}
   and .giveaway.enabled == true
   and .integrations == {subscribers: [{name: "chat-cards", adapter: "chat-cards", baseUrl: "http://127.0.0.1:8787",
@@ -89,21 +107,63 @@ contract_stop
 [ "$(stat -c %a "$CONTRACT_DIR/state-real/giveaway-pool")" = 600 ] || fail "giveaway-pool is readable by others"
 say "ok   multichat: secrets reach the server as variables only, config cannot carry one, state is written"
 
-# ---- the EventSub form fields ----
+# ---- EventSub: all of it, or none of it ----
 contract_fresh "EventSub from the form fields"
 contract_settings '.twitchClientId = " client-id " | .twitchLogin = "ExampleLogin" | .twitchBroadcasterId = " 42 "'
 contract_start
 contract_wait_healthy
 rendered '.twitch.eventsub == {clientId: "client-id", channels: [{login: "ExampleLogin", broadcasterId: "42"}]}'
 contract_stop
-contract_fresh "EventSub fields half filled in"
-contract_settings '.twitchClientId = "client-id"'
+
+# refused <scenario> <settings filter> <pattern> [secret keys...]: that start
+# is turned down (exit status 78, one line) before anything is written.
+refused() {
+  local name="$1" filter="$2" pattern="$3" key
+  shift 3
+  contract_fresh "$name"
+  contract_settings "$filter"
+  for key in "$@"; do contract_secret "$key" "value-of-$key"; done
+  contract_refuses "$pattern"
+  [ ! -e "$RUNTIME/settings.json" ] || fail "settings.json was rendered for a start that was refused"
+  [ -z "$(ls -A "$CONTRACT_DIR/state-real")" ] || fail "something was written into the state directory by a start that was refused"
+  ! grep -q 'value-of-' "$CONTRACT_DIR/log" || fail "the refusal prints a secret"
+}
+# One or two of the three fields: the line names the ones that are missing.
+refused "EventSub: the client id alone" '.twitchClientId = "client-id"' \
+  'EventSub is half configured: twitchLogin and twitchBroadcasterId are not set'
+refused "EventSub: no broadcaster id" '.twitchClientId = "client-id" | .twitchLogin = "examplelogin"' \
+  'EventSub is half configured: twitchBroadcasterId is not set'
+refused "EventSub: the broadcaster id alone" '.twitchBroadcasterId = "42"' \
+  'EventSub is half configured: twitchClientId and twitchLogin are not set'
+refused "EventSub: a field of blanks is not set" \
+  '.twitchClientId = "client-id" | .twitchLogin = " \t" | .twitchBroadcasterId = "42"' \
+  'EventSub is half configured: twitchLogin is not set'
+# A Twitch secret while all three fields are empty.
+refused "EventSub: the client secret without the fields" . \
+  'the secret twitch-client-secret is saved but twitchClientId, twitchLogin and twitchBroadcasterId are empty' \
+  twitch-client-secret
+refused "EventSub: the refresh token without the fields" . \
+  'the secret twitch-refresh-token is saved but twitchClientId, twitchLogin and twitchBroadcasterId are empty' \
+  twitch-refresh-token
+refused "EventSub: both Twitch secrets without the fields" . \
+  'the secrets twitch-client-secret and twitch-refresh-token are saved but' \
+  twitch-client-secret twitch-refresh-token
+# A broadcaster id that could name a file outside the state directory.
+refused "EventSub: a broadcaster id that is a path" \
+  '.twitchClientId = "client-id" | .twitchLogin = "examplelogin" | .twitchBroadcasterId = "../../escape"' \
+  'twitchBroadcasterId is not a Twitch user id' \
+  twitch-refresh-token
+[ -z "$(find "$CONTRACT_DIR" -name '*escape*')" ] || fail "a file was written outside the state directory"
+# A secret of blanks is no secret: nothing to refuse.
+contract_fresh "EventSub: blank Twitch secrets without the fields"
+contract_secret twitch-client-secret $' \n'
+contract_secret twitch-refresh-token $'\n'
 contract_start
 contract_wait_healthy
+no_env TWITCH_CLIENT_SECRET
 rendered '.twitch | has("eventsub") | not'
-grep -q 'not all set' "$CONTRACT_DIR/log" || fail "no line says why EventSub stays off"
 contract_stop
-say "ok   multichat: an EventSub channel is generated only from all three fields"
+say "ok   multichat: EventSub runs from all three fields, and a part of the set is refused (8 cases, exit status 78, one line each)"
 
 # ---- refusals ----
 contract_fresh "config is not an object"
@@ -126,7 +186,7 @@ say "ok   multichat: settings it cannot use are refused with exit status 78"
 # plugin's logic is a copy of that script's; this is what notices when the
 # original changes.
 contract_fresh "refresh-token seed"
-contract_settings '.twitchBroadcasterId = "42"'
+contract_settings '.twitchClientId = "client-id" | .twitchLogin = "demo" | .twitchBroadcasterId = "42"'
 seed="$CONTRACT_DIR/secrets/twitch-refresh-token"
 token="$CONTRACT_DIR/state-real/twitch-refresh-42"
 upstream="${MULTICHAT_UPSTREAM_START:-}"
@@ -203,7 +263,9 @@ seed_run "replaced seed, second start"
 holds ROTATED-3 "replaced seed, second start"
 
 # The first start over an existing token with no hash yet only records the hash.
-rm "$token.seed" "$theirs/state/twitch-refresh-42.seed"
+rm "$token.seed"
+# (Not there in a run without MULTICHAT_UPSTREAM_START.)
+rm -f "$theirs/state/twitch-refresh-42.seed"
 write_seed 'SEED-3\n'
 seed_run "existing token, no hash yet"
 holds ROTATED-3 "existing token, no hash yet"
@@ -242,20 +304,26 @@ else
   say "ok   multichat: the refresh-token seed follows multichat's rules (13 cases; MULTICHAT_UPSTREAM_START not set: not compared with its start script)"
 fi
 
-# Without a broadcaster id, or with one that is no id, the seed stays where it is.
-contract_fresh "seed without a broadcaster id"
-contract_secret twitch-refresh-token SEED-1
+# ---- a key set with `multichat set-youtube-key` outranks the secret ----
+# The secret's help text says so. multichat keeps a key it was handed at run
+# time in its state directory and reads that before YOUTUBE_API_KEY, so a key
+# saved in the dashboard afterwards is not the one in use. This pins the
+# order the text describes: if multichat changes it, the text is wrong.
+contract_fresh "a runtime YouTube key and the secret"
+# (multichat takes up a key only with a YouTube channel to watch.)
+contract_settings '.youtubeChannels = ["UCcontractchannel"]'
+contract_secret youtube-api-key "contract-secret-key-a"
 contract_start
 contract_wait_healthy
-grep -q 'twitchBroadcasterId is empty' "$CONTRACT_DIR/log" || fail "no line says why the seed was not installed"
+status '.youtube.key.source == "environment"'
+curl --silent --fail --output /dev/null -X POST -H 'content-type: text/plain' \
+  --data 'contract-runtime-key' "$BASE/api/youtube-key" || fail "POST /api/youtube-key failed"
 contract_stop
-[ -z "$(ls -A "$CONTRACT_DIR/state-real")" ] || fail "something was written without a broadcaster id"
-contract_fresh "seed with a broadcaster id that is a path"
-contract_settings '.twitchBroadcasterId = "../../escape"'
-contract_secret twitch-refresh-token SEED-1
+contract_again
+contract_secret youtube-api-key "contract-secret-key-b"
 contract_start
 contract_wait_healthy
-grep -q 'not a Twitch user id' "$CONTRACT_DIR/log" || fail "no line says why the seed was not installed"
+has_env YOUTUBE_API_KEY "contract-secret-key-b"
+status '.youtube.key.source == "persisted"'
 contract_stop
-[ -z "$(find "$CONTRACT_DIR" -name '*escape*')" ] || fail "a file was written outside the state directory"
-say "ok   multichat: without a usable broadcaster id the seed is left alone"
+say "ok   multichat: a key set with set-youtube-key is used before the youtube-api-key secret, as its help text says"

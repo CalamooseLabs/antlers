@@ -12,10 +12,16 @@
 # without even the secrets directory), once with every secret of the manifest
 # set, and once per secret with that one alone:
 #   - the plugin starts and its health URL answers 200,
-#   - every overlay path and every page of its manifest answers 200,
+#   - every overlay path and every page of its manifest answers 200, as
+#     mailroom hands the URL to OBS: no token, no header. A secret that puts
+#     an overlay behind a token therefore fails here (the source would show
+#     the refusal on program while the plugin reads "running"),
 #   - SIGTERM ends it within 10 s with exit status 0 or 143 (an app that
 #     installs no handler dies of the signal: also a clean end), and nothing
 #     listens on its port afterwards,
+# then SIGTERM in the first moments of a start, while the entry point is still
+# the shell that prepares the server (a Stop pressed right after Start): gone
+# with status 0 or 143 and without a line that blames the package,
 # and then what every entry point must refuse (exit status 78, one line): a
 # contract of another version, another plugin's id, a settings file that is not
 # JSON, a setting whose value does not fit its declared type.
@@ -29,18 +35,21 @@
 # Needs bash, coreutils, grep, jq and curl on PATH, and Linux's /proc. The
 # plugin itself is started with an empty PATH: it must bring its own tools.
 #
+# A plugin whose defaults alone do not start in every one of those scenarios
+# has fixtures/<id>-contract-settings.json: a JSON object laid over the
+# manifest's defaults in the generic run (chat-cards: mock mode, because it
+# refuses to start without a key; multichat: the three EventSub fields,
+# because it refuses a Twitch secret without them).
+#
 # Knobs (environment):
-#   CONTRACT_SETTINGS       a JSON file laid over the manifest's defaults in
-#                           every scenario of the generic run
-#   CONTRACT_AUTH_SECRET    the key of a secret that puts the plugin's pages
-#                           behind a token: in a scenario where it is set, a
-#                           page must answer 401 without `?token=<value>` and
-#                           200 with it
+#   CONTRACT_SETTINGS       a JSON file to lay over the defaults instead of
+#                           that fixture
 #   CONTRACT_START_TIMEOUT  seconds to wait for the health URL (default 90)
 #   CONTRACT_STOP_TIMEOUT   seconds SIGTERM may take (default 10)
 # shellcheck disable=SC2016  # jq filters are single-quoted so that jq, not the shell, reads their $variables
 set -euo pipefail
 
+CONTRACT_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONTRACT_START_TIMEOUT="${CONTRACT_START_TIMEOUT:-90}"
 CONTRACT_STOP_TIMEOUT="${CONTRACT_STOP_TIMEOUT:-10}"
 CONTRACT_PID=""
@@ -88,6 +97,9 @@ contract_init() {
   jq -e '.api == 1 and (.id | type) == "string" and (.health.path | type) == "string"' "$MANIFEST" >/dev/null \
     || fail "$MANIFEST is not a manifest for plugin API 1"
   PLUGIN_ID="$(jq -r .id "$MANIFEST")"
+  if [ -z "${CONTRACT_SETTINGS:-}" ] && [ -f "$CONTRACT_HERE/fixtures/$PLUGIN_ID-contract-settings.json" ]; then
+    CONTRACT_SETTINGS="$CONTRACT_HERE/fixtures/$PLUGIN_ID-contract-settings.json"
+  fi
   CONTRACT_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/mailroom-plugin-contract.XXXXXX")"
   trap contract_cleanup EXIT
 }
@@ -137,6 +149,14 @@ contract_settings() {
   shift
   jq "$@" "$filter" "$CONTRACT_DIR/settings.json" >"$CONTRACT_DIR/settings.json.new"
   mv -f "$CONTRACT_DIR/settings.json.new" "$CONTRACT_DIR/settings.json"
+}
+
+# contract_generic_settings: lays CONTRACT_SETTINGS (the plugin's fixture, see
+# the header) over the defaults of the current scenario.
+contract_generic_settings() {
+  if [ -n "${CONTRACT_SETTINGS:-}" ]; then
+    contract_settings '. + $extra[0]' --slurpfile extra "$CONTRACT_SETTINGS"
+  fi
 }
 
 # contract_secret <key> <value>: the secret as mailroom stores it: the value
@@ -247,21 +267,14 @@ contract_env() {
   return 1
 }
 
-# contract_pages: every overlay path and page of the manifest. With
-# CONTRACT_AUTH_SECRET set in this scenario: 401 without the token, 200 with.
+# contract_pages: every overlay path and page of the manifest answers 200 to
+# a plain GET, whatever secrets are set. That is the request OBS makes:
+# mailroom builds an overlay's URL from the manifest's path and cannot add a
+# token to it.
 contract_pages() {
-  local path token="" sep
-  if [ -n "${CONTRACT_AUTH_SECRET:-}" ] && [ -s "$CONTRACT_DIR/secrets/$CONTRACT_AUTH_SECRET" ]; then
-    token="$(<"$CONTRACT_DIR/secrets/$CONTRACT_AUTH_SECRET")"
-  fi
+  local path
   while IFS= read -r path; do
-    if [ -z "$token" ]; then
-      contract_get "$path"
-    else
-      contract_get "$path" 401
-      case "$path" in *\?*) sep="&" ;; *) sep="?" ;; esac
-      contract_get "$path${sep}token=$token"
-    fi
+    contract_get "$path"
   done < <(jq -r '(.overlays[].path), (.pages[].path)' "$MANIFEST")
 }
 
@@ -270,9 +283,7 @@ contract_scenario() {
   local name="$1" key
   shift
   contract_fresh "$name"
-  if [ -n "${CONTRACT_SETTINGS:-}" ]; then
-    contract_settings '. + $extra[0]' --slurpfile extra "$CONTRACT_SETTINGS"
-  fi
+  contract_generic_settings
   for key in "$@"; do
     contract_secret "$key" "contract-value-of-$key"
   done
@@ -302,7 +313,7 @@ contract_refusals() {
     type="$(jq -r --arg key "$key" '.settings[] | select(.key == $key) | .type' "$MANIFEST")"
     # A number where text belongs, text where anything else belongs.
     case "$type" in
-      string | text | select) wrong=7 ;;
+      string | select) wrong=7 ;;
       *) wrong='"not this"' ;;
     esac
     contract_fresh "refuses a setting of the wrong type"
@@ -310,6 +321,33 @@ contract_refusals() {
     contract_refuses "setting $key must be "
   fi
   say "ok   $PLUGIN_ID: refuses what is not its contract (exit status 78, one line each)"
+}
+
+# contract_early_stops: SIGTERM a few milliseconds into a start, at several
+# offsets, so that some land while the entry point is still the shell of the
+# prelude and some after it became the server. Either way the plugin must be
+# gone with status 0 or 143, and its log must not hold the line the prelude
+# keeps for a body that ends without starting a server: a signal is not that
+# mistake. (bash runs an EXIT trap on a fatal signal too. Without the
+# prelude's signal handlers most of these starts leave the line.)
+contract_early_stops() {
+  local delay
+  for delay in 0 0.005 0.01 0.02 0.03 0.05 0.08 0.12; do
+    contract_fresh "SIGTERM $delay s after the start"
+    contract_generic_settings
+    contract_start
+    sleep "$delay"
+    kill -TERM "$CONTRACT_PID" 2>/dev/null || true
+    contract_wait_exit "$CONTRACT_STOP_TIMEOUT"
+    case "$CONTRACT_STATUS" in
+      0 | 143) ;;
+      *) fail "the plugin ended with status $CONTRACT_STATUS after an early SIGTERM (0 or 143 expected)" ;;
+    esac
+    if grep -q 'ended without starting the server' "$CONTRACT_DIR/log"; then
+      fail "a SIGTERM during the start was reported as an entry point that starts no server"
+    fi
+  done
+  say "ok   $PLUGIN_ID: SIGTERM in the first moments of a start ends it quietly (8 offsets up to 120 ms)"
 }
 
 contract_main() {
@@ -321,9 +359,7 @@ contract_main() {
   # A secrets directory that is not there at all is "no secret is set" too.
   contract_fresh "no secrets directory"
   rmdir "$CONTRACT_DIR/secrets"
-  if [ -n "${CONTRACT_SETTINGS:-}" ]; then
-    contract_settings '. + $extra[0]' --slurpfile extra "$CONTRACT_SETTINGS"
-  fi
+  contract_generic_settings
   contract_start
   contract_wait_healthy
   contract_stop
@@ -334,6 +370,7 @@ contract_main() {
       contract_scenario "only $key" "$key"
     done
   fi
+  contract_early_stops
   contract_refusals
   say "ok   $PLUGIN_ID: the contract holds"
 }

@@ -1,0 +1,5 @@
+{
+  "chat-cards": ["cards"],
+  "cobblemon-overlay": ["cobblemon-toasts", "cobblemon-badges", "cobblemon-graveyard"],
+  "multichat": ["chat", "alerts", "giveaway"]
+}

@@ -2,8 +2,8 @@
 # chat-cards.sh — what only the chat-cards plugin does, on top of contract.sh:
 # it refuses to start without a CardSight key unless mock mode is on, settings
 # become `--flag=value` arguments, secrets become `--...-file` flags that name
-# the secret's file (never its value), and the session lands in the state
-# directory.
+# the secret's file (never its value), chat-cards' own access token is never
+# switched on, and the session lands in the state directory.
 #
 #   chat-cards.sh <plugin store path>
 #
@@ -23,6 +23,21 @@ has_arg() { argv | grep -qxF -- "$1" || fail "the server was not started with $1
 no_arg() { ! argv | grep -q -- "^$1" || fail "the server was started with $1"; }
 health() { curl --silent --fail "$BASE/healthz" | jq -e "$@" >/dev/null || fail "/healthz is not as expected: $*"; }
 
+# ---- the manifest: the first view, and no access token ----
+# mailroom's dashboard folds away what the manifest marks `advanced`. What is
+# left is what a first install needs; rate and pricing knobs are for later.
+jq -e '
+  [.settings[] | select(.advanced | not) | .key] == ["mock", "segment", "packSize", "reportUrl"]
+  and [.secrets[] | select(.advanced | not) | .key] == ["api-key", "pricecharting-token", "report-token"]' \
+  "$MANIFEST" >/dev/null || fail "the fields that are not advanced are not the ones a first install needs"
+# chat-cards' shared access token is not offered: with it every page but
+# /healthz answers 401, and the overlay URL mailroom hands to OBS carries no
+# token. (The generic run would fail on such a secret too: it fetches every
+# overlay with every secret set.)
+jq -e '[.secrets[].key] | index("token") | not' "$MANIFEST" >/dev/null \
+  || fail "the manifest offers chat-cards' access token as a secret"
+say "ok   chat-cards: the first view is mock, segment, pack size and report URL, and there is no access token"
+
 # ---- neither a key nor mock mode: one line, exit status 78 ----
 contract_fresh "no key, mock off"
 contract_refuses 'there is no CardSight API key'
@@ -40,15 +55,20 @@ say "ok   chat-cards: refuses to start without a key unless mock mode is on"
 # ---- mock mode, the defaults ----
 contract_fresh "mock mode, default settings"
 contract_settings '.mock = true'
+# Three ways chat-cards would be handed an access token, none of which may
+# work: a systemd credential named "token", its CHAT_CARDS_TOKEN_FILE, and a
+# file named "token" in the secrets directory (a secret the manifest does not
+# have). With one, every page but /healthz answers 401.
 mkdir "$CONTRACT_DIR/credentials"
 printf 'stray-credential' >"$CONTRACT_DIR/credentials/token"
+contract_secret token "stray-secret"
 contract_start CARDSIGHTAI_API_KEY=stale-key CHAT_CARDS_PORT=1 CHAT_CARDS_SEGMENT=stale \
-  CREDENTIALS_DIRECTORY="$CONTRACT_DIR/credentials"
+  CREDENTIALS_DIRECTORY="$CONTRACT_DIR/credentials" CHAT_CARDS_TOKEN_FILE="$CONTRACT_DIR/credentials/token"
 contract_wait_healthy
 health '.ok == true and .mock == true'
-# chat-cards would take a credential named "token" as its access token and
-# put every page behind it.
 contract_get /overlay
+contract_get /scan
+! contract_env CHAT_CARDS_TOKEN_FILE >/dev/null || fail "the caller's CHAT_CARDS_TOKEN_FILE reached the server"
 ! contract_env CREDENTIALS_DIRECTORY >/dev/null || fail "the caller's CREDENTIALS_DIRECTORY reached the server"
 has_arg --mock
 has_arg "--host=127.0.0.1"

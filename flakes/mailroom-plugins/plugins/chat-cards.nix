@@ -18,6 +18,13 @@ mkPlugin {
     # credential named like a secret over the flag that names a file. Whatever
     # the caller's environment held, the server gets exactly what the contract
     # says: its settings, and the secrets that are set.
+    #
+    # CHAT_CARDS_TOKEN_FILE and a credential named "token" are chat-cards' own
+    # shared access token, which this plugin does NOT offer (no secret of the
+    # manifest, no --token-file below): with it every page but /healthz
+    # answers 401, the overlay URL mailroom hands to OBS cannot carry a token,
+    # and the full-frame `cards` source would show that refusal on program
+    # while the plugin reads "running".
     unset CREDENTIALS_DIRECTORY CARDSIGHTAI_API_KEY \
       CHAT_CARDS_HOST CHAT_CARDS_PORT CHAT_CARDS_STATE_DIR CHAT_CARDS_API_BASE CHAT_CARDS_SEGMENT \
       CHAT_CARDS_API_KEY_FILE CHAT_CARDS_TOKEN_FILE CHAT_CARDS_PRICECHARTING_TOKEN_FILE \
@@ -76,9 +83,11 @@ mkPlugin {
     fi
 
     # A secret is named to chat-cards only when it is set: a flag that points
-    # at a file that is not there stops the server at start.
+    # at a file that is not there stops the server at start. These three are
+    # the manifest's secrets; a file of any other name in the secrets
+    # directory is not read.
     for pair in api-key:--api-key-file pricecharting-token:--pricecharting-token-file \
-      report-token:--report-token-file token:--token-file; do
+      report-token:--report-token-file; do
       if path="$(secret_file "''${pair%%:*}")"; then
         args+=("''${pair#*:}=$path")
       fi

@@ -11,12 +11,11 @@
 # for `pkgs` or `lib`, every refresh downloads nixpkgs. The
 # `mailroom-plugins-pure` check evaluates this file ALONE to keep it that way;
 # the few helpers below are therefore plain functions over attribute sets.
+# The one file it reads is this flake's own flake.lock, as text (see VERSIONS).
 #
 # The rules a manifest must satisfy (lengths, patterns, ranges) are mailroomd's
 # `validate_catalogue`; the `mailroom-plugins-catalogue` check mirrors them, so
-# a manifest mailroom would refuse fails `nix flake check` here first. The
-# same check compares every `version` with what the package is built from and
-# says what to write when they differ.
+# a manifest mailroom would refuse fails `nix flake check` here first.
 #
 # One source: `default.nix` hands `plugins.<id>` to `mkPlugin`, which writes it
 # as the package's share/mailroom-plugin/manifest.json. Each entry carries its
@@ -27,12 +26,24 @@
 # from the installed one, so a version must change whenever what the package
 # builds changes:
 #   multichat, chat-cards  "<upstream version>+<first 7 characters of the
-#                          locked input's revision>": changes with every
-#                          `nix flake update multichat` / `chat-cards`.
+#                          revision the input is locked to>". The revision
+#                          part is read from flake.lock (`lockedVersion`
+#                          below), so it moves by itself with every
+#                          `nix flake update multichat` / `chat-cards`. Only
+#                          the upstream version is written by hand; the
+#                          `mailroom-plugins-catalogue` check says what to
+#                          write when the input's package no longer has it.
 #   cobblemon-overlay      "<version of flakes/cobblemon-overlay>+<counter>":
 #                          raise the counter with any change under
 #                          flakes/cobblemon-overlay/app/src or sprites, or to
-#                          plugins/cobblemon-overlay.nix.
+#                          plugins/cobblemon-overlay.nix. The same check says
+#                          so when the sources moved and the counter did not.
+#
+# FIRST VIEW AND `advanced`. mailroom's dashboard shows a plugin's settings
+# and secrets as one form and folds away the fields marked `advanced`. What
+# stays in view is what a first install needs; what only a particular set-up
+# needs (pairing tokens between plugins, pricing knobs, the free-form JSON) is
+# `advanced = true`.
 #
 # Texts here are shown in mailroom's dashboard: plain sentences, no markup.
 # Geometry is for a 1920x1080 canvas; mailroom scales x, y and scale by its own
@@ -40,12 +51,34 @@
 # host used for its statically wired services, so a host that moves to plugins
 # keeps its OBS items and their layout.
 let
+  # This flake's own lock file, read as data: `nodes.<node>.locked.rev` is the
+  # revision an input is locked to. Reading the FILE fetches nothing (measured:
+  # it evaluates offline, also with inputs that cannot be fetched at all),
+  # while the flake's `inputs.<name>.rev` forces that input's download, and
+  # with it every "Refresh list" on the stream box.
+  lock = builtins.fromJSON (builtins.readFile ../../flake.lock);
+
+  # lockedVersion <input> <upstream version>: the version of a plugin whose
+  # app is a flake input, "<upstream version>+<7 characters of its revision>".
+  # `nodes.root.inputs.<input>` names the input's node in the lock. An input
+  # that is not locked to a revision (a `path:` lock while developing) reads
+  # as "+unlocked": the list still evaluates, and the
+  # `mailroom-plugins-catalogue` check refuses to pass with it.
+  lockedVersion = input: upstream: let
+    locked = lock.nodes.${lock.nodes.root.inputs.${input}}.locked;
+  in "${upstream}+${
+    if locked ? rev
+    then builtins.substring 0 7 locked.rev
+    else "unlocked"
+  }";
+
   # A settings field with every key mailroom knows, so an entry below only
   # states what differs. `default` must fit `type`.
   setting = attrs:
     {
       help = "";
       required = false;
+      advanced = false;
       placeholder = "";
       options = null;
       min = null;
@@ -59,11 +92,19 @@ let
     {
       help = "";
       required = false;
+      advanced = false;
     }
     // attrs;
 
   # An overlay: an OBS browser source mailroom adds for the plugin. Hidden
   # unless the entry says otherwise (nothing new appears on program by itself).
+  #
+  # AN OVERLAY'S `name` IS ITS IDENTITY IN OBS. mailroom keeps the operator's
+  # position, size and visibility per name. A name changed in a later version
+  # is one overlay dropped and another added: the operator's layout for it is
+  # deleted on update. Change a label or a path freely, never a name. The
+  # `mailroom-plugins-catalogue` check holds every name against
+  # tests/released-overlays.json.
   overlay = attrs:
     {
       x = 0;
@@ -86,7 +127,7 @@ in {
       name = "Multichat";
       summary = "Twitch and YouTube chat in one column, alert pop-ups and the giveaway reel.";
       description = "Combines Twitch IRC chat and YouTube Live Chat into one viewer and serves three OBS pages: the chat column, the alert pop-ups (follows, cheers, subs, raids, Super Chats) and the giveaway case reel. Twitch chat needs no account. YouTube chat needs a YouTube Data API key. Alerts, the follow gate and chat replies need a Twitch application (client id and secret) and a refresh token from `multichat login`. Giveaways, channel points, alert themes and integrations are configured in the free-form `config` setting. mailroom's go-live webhook wakes YouTube live detection.";
-      version = "0.1.0+17296ea";
+      version = lockedVersion "multichat" "0.1.0";
       homepage = "https://github.com/The-Company-Inc-Nerds/multichat";
       attr = "mailroom-plugin-multichat";
       api = 1;
@@ -115,6 +156,7 @@ in {
         (setting {
           key = "controlAccess";
           label = "Who may press the giveaway buttons";
+          advanced = true;
           type = "select";
           default = "loopback";
           options = ["loopback" "lan" "any"];
@@ -125,7 +167,7 @@ in {
           label = "Twitch client id";
           type = "string";
           default = "";
-          help = "Client id of the Twitch application EventSub runs under: alerts, the follow gate and chat replies. Used together with the Twitch client secret. EventSub is off until this, the login and the broadcaster id are all set.";
+          help = "Client id of the Twitch application EventSub runs under: alerts, the follow gate and chat replies. Used together with the Twitch client secret. Set this, the EventSub channel and the broadcaster id together, or leave all three empty to run without alerts: with only some of them set, the plugin refuses to start.";
         })
         (setting {
           key = "twitchLogin";
@@ -140,12 +182,13 @@ in {
           label = "Twitch broadcaster id";
           type = "string";
           default = "";
-          help = "Numeric id of that channel, as `multichat login` prints it. It names the stored refresh token, so the refresh token secret is ignored while this is empty.";
+          help = "Numeric id of that channel, as `multichat login` prints it. It names the file the refresh token is kept in.";
           placeholder = "123456789";
         })
         (setting {
           key = "config";
           label = "More settings (JSON)";
+          advanced = true;
           type = "json";
           default = {};
           help = "A JSON object merged over the generated settings.json: alerts, giveaway, integrations, channelPoints, youtube.dailyQuota and the rest of multichat's docs/configuration.md. Secrets are not read from here: key and token fields are dropped, use the secrets below. server.host and server.port always come from mailroom.";
@@ -157,37 +200,41 @@ in {
         (secret {
           key = "youtube-api-key";
           label = "YouTube API key";
-          help = "YouTube Data API v3 key. Needed for YouTube chat, Super Chats and memberships. Twitch chat works without any secret.";
+          help = "YouTube Data API v3 key. Needed for YouTube chat, Super Chats and memberships. Twitch chat works without any secret. A key set with `multichat set-youtube-key` on the box wins over this one.";
         })
         (secret {
           key = "twitch-client-secret";
           label = "Twitch client secret";
-          help = "Secret of the Twitch application named by the client id setting. Needed for alerts, the follow gate, chat replies and channel badge art.";
+          help = "Secret of the Twitch application named by the client id setting. Needed for alerts, the follow gate, chat replies and channel badge art. It belongs to the three EventSub settings: while they are empty and this is saved, the plugin refuses to start.";
         })
         (secret {
           key = "twitch-refresh-token";
           label = "Twitch refresh token (seed)";
-          help = "From `multichat login`. Only a seed: Twitch rotates the token and the current one lives in the plugin's data. Save a new one here after a new login and restart. Needs the broadcaster id setting.";
+          help = "From `multichat login`. Only a seed: Twitch rotates the token and the current one lives in the plugin's data. Save a new one here after a new login and restart. It belongs to the three EventSub settings: while they are empty and this is saved, the plugin refuses to start.";
         })
         (secret {
           key = "control-token";
           label = "Giveaway control token";
+          advanced = true;
           help = "Asked of callers that are not this host when they press the giveaway buttons (control access lan or any). Open /giveaway?token=... once on the device.";
         })
         (secret {
           key = "callback-token";
           label = "Pack report token";
-          help = "Bearer token chat-cards must present when it reports a pack (/api/turn-report). Without it only this host may report. The same value as chat-cards' report token.";
+          advanced = true;
+          help = "Bearer token chat-cards must present when it reports a pack (/api/turn-report). Without it only this host may report. The same value as chat-cards' report-token secret.";
         })
         (secret {
           key = "effects-token";
           label = "Cobblemon overlay effects token";
-          help = "Bearer token for the cobblemon-overlay effect routes (channel points). The same value as cobblemon-overlay's effects token.";
+          advanced = true;
+          help = "Bearer token for the cobblemon-overlay effect routes (channel points). The same value as cobblemon-overlay's effects-token secret.";
         })
         (secret {
           key = "chat-cards-token";
           label = "chat-cards access token";
-          help = "Sent to the integration subscriber named chat-cards when multichat opens a pack. The same value as chat-cards' access token. The subscriber itself is configured under integrations.subscribers in the config setting.";
+          advanced = true;
+          help = "Sent as a bearer token to the integration subscriber named chat-cards when multichat opens a pack. Only for a chat-cards that asks for an access token, which the chat-cards plugin does not: leave it unset beside that plugin. The subscriber itself is configured under integrations.subscribers in the config setting.";
         })
       ];
 
@@ -249,7 +296,7 @@ in {
       name = "Chat Cards";
       summary = "Scan trading cards from a phone, price them and show the pack on stream.";
       description = "The producer opens the scanner page on a phone, photographs each card of a pack, and the cards appear on the stream overlay with their market value and a running total. Cards are identified by CardSight AI (a billed call per scan) and priced from PriceCharting when its token is set, otherwise from CardSight's completed sales. With the report URL set, every pack is reported to multichat for the giveaway ledger. Mock mode serves canned cards and prices for rehearsals: no key, nothing billed.";
-      version = "0.1.0+0fc8e39";
+      version = lockedVersion "chat-cards" "0.1.0";
       homepage = "https://github.com/The-Company-Inc-Nerds/chat-cards";
       attr = "mailroom-plugin-chat-cards";
       api = 1;
@@ -293,6 +340,7 @@ in {
         (setting {
           key = "rateLimit";
           label = "API requests per second";
+          advanced = true;
           type = "number";
           default = 3.0;
           min = 0;
@@ -302,6 +350,7 @@ in {
         (setting {
           key = "pricingPeriod";
           label = "Pricing: lookback";
+          advanced = true;
           type = "string";
           default = "1y";
           help = "How far back comparable sales count: 7d, 2w, 3m, 1y, 365d, all. A narrow window leaves more of a pack unpriced; a wide one lags a price that moved.";
@@ -310,6 +359,7 @@ in {
         (setting {
           key = "pricingListingType";
           label = "Pricing: listings";
+          advanced = true;
           type = "select";
           default = "auction";
           options = ["auction" "fixed" "both"];
@@ -318,6 +368,7 @@ in {
         (setting {
           key = "pricingLimit";
           label = "Pricing: sale records per card";
+          advanced = true;
           type = "number";
           default = 50;
           min = 1;
@@ -327,6 +378,7 @@ in {
         (setting {
           key = "pricingStatistic";
           label = "Pricing: statistic";
+          advanced = true;
           type = "select";
           default = "median";
           options = ["median" "mean" "latest"];
@@ -335,6 +387,7 @@ in {
         (setting {
           key = "pricingFallbacks";
           label = "Pricing: estimate without sales";
+          advanced = true;
           type = "boolean";
           default = true;
           help = "With no completed sales for a card, estimate from older sales, asking prices or active listings; the overlay marks such a value with ~. Off shows a dash instead.";
@@ -342,6 +395,7 @@ in {
         (setting {
           key = "bulkValue";
           label = "Bulk value";
+          advanced = true;
           type = "number";
           default = 0.1;
           min = 0;
@@ -351,6 +405,7 @@ in {
         (setting {
           key = "keepUnmatched";
           label = "Keep unidentified scans";
+          advanced = true;
           type = "boolean";
           default = false;
           help = "Keep scans the API could not identify, to correct them by hand in the scanner. Off removes them so the card can be scanned again.";
@@ -371,13 +426,16 @@ in {
         (secret {
           key = "report-token";
           label = "multichat report token";
-          help = "Bearer token multichat asks for on /api/turn-report (its pack report token). Only needed when multichat asks for one; on the same host it accepts reports over loopback without.";
+          help = "The same value as multichat's callback-token secret (its pack report token): the bearer token multichat asks for on /api/turn-report. Only needed when multichat asks for one; on the same host it accepts reports over loopback without.";
         })
-        (secret {
-          key = "token";
-          label = "Access token";
-          help = "When set, the scanner, the overlay and the API all ask for it: open /scan?token=... once on the phone. The overlay mailroom adds carries no token and stays blank, and multichat needs the same value as its chat-cards access token. Leave unset on a LAN you trust.";
-        })
+        # chat-cards' own shared access token (--token-file) is NOT offered.
+        # With it every page but /healthz answers 401. The overlay URL
+        # mailroom hands to OBS cannot carry a token, so the full-frame `cards`
+        # source would show that refusal on program while the plugin reads
+        # "running", and multichat's giveaway draws would open no pack. The
+        # contract check starts every plugin with every secret set and expects
+        # each overlay to answer 200 without a token, which a secret of that
+        # kind fails.
       ];
 
       overlays = [

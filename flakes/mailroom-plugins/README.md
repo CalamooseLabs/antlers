@@ -20,6 +20,8 @@ plugin is installed, and runs it in a sandboxed systemd unit under a user of its
 | `tests/contract.sh` | Drives a built plugin through the contract on loopback. |
 | `tests/<id>.sh` | What only that plugin does (sources `contract.sh`). |
 | `tests/catalogue.jq` | The rules a manifest must satisfy, mirroring mailroom's validator. |
+| `tests/released-overlays.json` | The overlay names each plugin has carried so far. A name that disappears fails the catalogue check. |
+| `tests/fixtures/` | Inputs of the tests, among them `<id>-contract-settings.json`: settings the generic contract run lays over a plugin's defaults. |
 
 | Plugin | Package | Port | What it adds |
 | --- | --- | --- | --- |
@@ -77,14 +79,15 @@ its log. Any other failure is restarted with back-off.
 multichat = {
   id = "multichat";              # equal to the attribute name
   name = "Multichat"; summary = "…"; description = "…";
-  version = "0.1.0+17296ea";     # mailroom offers "Update" when this differs from the installed one
+  version = lockedVersion "multichat" "0.1.0";   # "0.1.0+17296ea": mailroom offers "Update" when this differs from the installed one
   homepage = "https://…";
   attr = "mailroom-plugin-multichat";   # the package of this flake that mailroom builds
   api = 1;
   port = 8081; lan = false; lanReason = "why somebody on the LAN needs this port";
   health.path = "/api/status";
   settings = [ (setting { key = "twitchChannels"; label = "…"; type = "list"; default = []; help = "…"; }) … ];
-  secrets  = [ (secret  { key = "youtube-api-key"; label = "…"; help = "…"; }) … ];
+  secrets  = [ (secret  { key = "youtube-api-key"; label = "…"; help = "…"; })
+               (secret  { key = "control-token"; label = "…"; advanced = true; help = "…"; }) … ];
   overlays = [ (overlay { name = "chat"; label = "…"; path = "/overlay?direction=down";
                           width = 350; height = 475; x = 0; y = 223; scenes = […]; visible = true; }) … ];
   webhooks = [ { path = "/api/live"; events = [ "stream.started" "stream.stopped" "stream.state" ]; } ];
@@ -92,33 +95,58 @@ multichat = {
 };
 ```
 
-Setting types are `string`, `text`, `number`, `boolean`, `select` (with `options`), `list` (of
-strings) and `json`. Overlay geometry is for a 1920x1080 canvas; mailroom scales `x`, `y` and
-`scale` by its own canvas height.
+Setting types are `string`, `number`, `boolean`, `select` (with `options`), `list` (of
+strings) and `json`; there is no other (mailroom refuses a plugin with a type it does not
+know). Overlay geometry is for a 1920x1080 canvas; mailroom scales `x`, `y` and `scale` by its
+own canvas height.
 
-**The file is pure data and must stay that way.** It takes no arguments and imports nothing.
+A setting or a secret marked `advanced = true` is folded away in the dashboard's form. What
+stays in view is what a first install needs. Mark what only a particular set-up needs: the
+tokens that pair one plugin with another, tuning knobs, a free-form JSON box. The plugins'
+own tests pin which fields are in the first view.
+
+**An overlay's `name` is its identity in OBS: renaming one in a later version deletes the
+operator's layout for it.** mailroom keeps position, size and visibility per name, so to it a
+renamed overlay is one overlay dropped and another added. Change a label or a path, never a
+name. `tests/released-overlays.json` records every name; the `mailroom-plugins-catalogue`
+check fails when one is gone, and asks for a new one to be recorded.
+
+A secret must not put an overlay behind a login. mailroom builds the URL it gives OBS from
+the manifest's `path` and cannot add a token to it, so such an overlay would show the app's
+refusal on program while the plugin reads "running". The contract check fetches every
+overlay with every secret set and expects 200.
+
+**The file is pure data and must stay that way.** It takes no arguments and imports nothing;
+the one file it reads is the flake's own `flake.lock`, as text (for versions, below).
 mailroom evaluates it on the stream box at every "Refresh list"; as long as it touches neither
 `pkgs`, nixpkgs' `lib` nor a flake input, that evaluation fetches nothing but antlers itself.
 Read it with the leading dot, `#.mailroomPlugins`: without it nix first looks for
 `packages.<system>.mailroomPlugins`, and that forces nixpkgs. Two checks guard this:
-`mailroom-plugins-pure` evaluates the file alone, and the flake output is that file imported
-directly, not something `default.nix` passes along.
+`mailroom-plugins-pure` evaluates the file alone (with `flake.lock` beside it), and the flake
+output is that file imported directly, not something `default.nix` passes along.
 
-**Versions** cannot be computed in a pure file, so they are written by hand and checked:
+**Versions.** mailroom offers "Update" when a plugin's `version` differs from the installed
+one, so it has to change whenever what the package builds changes:
 
 | Plugin | Version | Changes when |
 | --- | --- | --- |
-| `multichat`, `chat-cards` | `<upstream version>+<first 7 characters of the locked revision>` | `nix flake update multichat` (or `chat-cards`) |
+| `multichat`, `chat-cards` | `lockedVersion "<input>" "<upstream version>"`: `<upstream version>+<first 7 characters of the revision the input is locked to>` | by itself with `nix flake update multichat` (or `chat-cards`): `catalogue.nix` reads the revision from `flake.lock`. The upstream version is written by hand |
 | `cobblemon-overlay` | `<version of flakes/cobblemon-overlay>+<counter>` | you raise the counter: with any change under `flakes/cobblemon-overlay/app/src` or `sprites`, or to `plugins/cobblemon-overlay.nix` |
 
-`nix build .#checks.x86_64-linux.mailroom-plugins-catalogue` fails when a version is stale and
-prints the line to write. For cobblemon-overlay it compares the app sources and the sprites
-with the fingerprints recorded as `released` in `plugins/cobblemon-overlay.nix`. A version
-that does not move hides a new build from every installed plugin.
+The revision comes from `builtins.fromJSON (builtins.readFile ../../flake.lock)`, not from the
+flake's `inputs.<name>.rev`: reading the lock file fetches nothing, while asking the input
+for its revision downloads it, on the stream box, at every refresh.
 
-A version does not change when only antlers' nixpkgs moves (a new deno or python under the
-same app). mailroom shows no update for that; installing the plugin again builds it against
-the new pin.
+`nix build .#checks.x86_64-linux.mailroom-plugins-catalogue` fails when a hand-written part is
+stale and prints the line to write: the upstream version when the input's package has another
+one, the counter when cobblemon-overlay's app sources or sprites no longer match the
+fingerprints recorded as `released` in `plugins/cobblemon-overlay.nix`. A version that does
+not move hides a new build from every installed plugin.
+
+What a version does NOT follow: antlers' nixpkgs (a new deno or python under the same app),
+and, for multichat and chat-cards, a change to the entry point alone (`plugins/<id>.nix`,
+the prelude in `lib.nix`) while the input stays at its revision. mailroom shows no update for
+those; installing the plugin again builds it from the tree as it is.
 
 ## mkPlugin and the prelude
 
@@ -165,7 +193,10 @@ fatal error. A secrets directory that does not exist reads as "no secret is set"
 
 `entry` must end by **`exec`ing the server**. systemd signals the unit's main process; a
 shell that started the server as a child would die of SIGTERM alone and leave the server
-running. A body that runs off its end is reported as a packaging mistake (78).
+running. A body that runs off its end is reported as a packaging mistake (78). A signal that
+arrives while the entry point is still the shell (a Stop pressed right after Start) is not:
+the prelude's handlers for TERM, INT, HUP and QUIT let the shell die of the signal, status
+143 for SIGTERM, without that line.
 
 Rules for an entry point:
 
@@ -212,10 +243,24 @@ A rotated token that works is never overwritten by an unchanged seed. The contra
 every case through both this entry point and the module's rendered script and compares what
 they leave behind.
 
-An EventSub channel is generated only when client id, login and broadcaster id are all set;
-`config` can supply `twitch.eventsub` itself. The `multichat` command-line client
-(`multichat login`, `multichat giveaway …`) is not part of the plugin; run it from the
-multichat flake, with `--port` set to the plugin's port.
+**EventSub is all of it or none of it.** The settings `twitchClientId`, `twitchLogin` and
+`twitchBroadcasterId` go together, and the secrets `twitch-client-secret` and
+`twitch-refresh-token` belong to them. The entry point refuses to start (78, one line that
+names what is missing) when one or two of the three settings are set, when one or both of
+the secrets are saved while the three are empty, and when the broadcaster id is not an id (it
+names files in the state directory). A multichat that came up with half of that would answer
+its health URL and show no alert. All three settings without the secrets do start: multichat
+then says in its log that it skips EventSub. `config` is merged over the generated
+`twitch.eventsub` (more `channels`, for example); it is not a second way to switch EventSub
+on: the client secret reaches multichat only from the `twitch-client-secret` secret, and that
+secret is refused while the three settings are empty.
+
+A YouTube key set on the box with `multichat set-youtube-key` wins over the
+`youtube-api-key` secret: multichat keeps it in its state directory and reads that first.
+The secret's help text says so, and `tests/multichat.sh` pins the order.
+
+The `multichat` command-line client (`multichat login`, `multichat giveaway …`) is not part
+of the plugin; run it from the multichat flake, with `--port` set to the plugin's port.
 
 ### chat-cards
 
@@ -228,8 +273,13 @@ refuses to start a plugin while a `required` secret is missing, mock mode includ
 chat-cards itself starts without a key and fails every scan. So the entry point holds the
 rule: no key and no mock mode is exit status 78 with one line saying which secret to save.
 
-With the `token` secret set, chat-cards puts every page behind it. The overlay URL mailroom
-gives OBS carries no token and then stays blank; the secret's help text says so.
+chat-cards' own shared access token (`--token-file`) is **not offered** as a secret. With it
+every page but `/healthz` answers 401; the overlay URL mailroom gives OBS cannot carry a
+token, so the full-frame `cards` source would show that refusal on program while the plugin
+reads "running", and multichat's giveaway draws would open no pack. The entry point names no
+token file and removes `CHAT_CARDS_TOKEN_FILE` and `CREDENTIALS_DIRECTORY` from the server's
+environment. What that leaves open: whoever reaches the port can scan (a billed call), reset
+and delete. Open the port only to a LAN you trust.
 
 The package's closure is about 460 MB, most of it ffmpeg: the upstream wrapper puts it on
 `PATH` for the package's video tools, which the server never runs.
@@ -250,7 +300,10 @@ their own, so the compiled binary and its denort download are not in the plugin'
 ## Add a plugin
 
 1. Add its entry to `catalogue.nix`: a new `id`, an `attr` of `mailroom-plugin-<id>`, a port
-   and overlay names no other entry uses. Keep the file pure.
+   and overlay names no other entry uses. Keep the file pure. Mark what a first install does
+   not need `advanced`. Choose the overlay names for good and record them in
+   `tests/released-overlays.json`: **an overlay's `name` is its identity in OBS, and renaming
+   one in a later version deletes the operator's layout for it.**
 2. Write `plugins/<id>.nix`: a function of `{ mkPlugin, manifest, <the app>, … }` that
    returns `mkPlugin { id; inherit manifest; entry = …; }`. Translate the contract into
    whatever the app takes, and `exec` it.
@@ -260,7 +313,9 @@ their own, so the compiled binary and its denort download are not in the plugin'
 4. Add `mailroom-plugin-<id>-contract` to the root flake's checks
    (`mailroomPluginContract "<id>" { }`) and write `tests/<id>.sh` for what only this plugin
    does. An empty `tests/<id>.sh` that sources `contract.sh` and calls `contract_init "$@"`
-   is a valid start.
+   is a valid start. If the plugin does not start from its defaults in every scenario of the
+   generic run (no secret, every secret, each secret alone), give it a
+   `tests/fixtures/<id>-contract-settings.json`.
 5. `git add` the new files, then build the checks below.
 
 ## Test a plugin locally
@@ -284,13 +339,15 @@ nix eval --json .#.mailroomPlugins | jq -r -f flakes/mailroom-plugins/tests/cata
 
 `contract.sh` starts the plugin the way mailroom's unit does: the contract's variables and
 nothing else in the environment, a `PATH` that does not exist, a settings file with the
-manifest's defaults, a state directory that is a symlink, a free loopback port. It runs once
-without secrets, once without the secrets directory, once with every secret, once per secret
-alone, and each time waits for the
-health URL, fetches every overlay path and page, sends SIGTERM and expects the plugin gone
-within 10 s with exit status 0 or 143 and nothing left listening. Then it checks the refusals
-every entry point shares. `CONTRACT_KEEP=1` leaves the scratch directories (settings, the
-plugin's log, its state) in `$TMPDIR` for a look.
+manifest's defaults (plus `tests/fixtures/<id>-contract-settings.json` where a plugin has
+one: mock mode for chat-cards, the three EventSub fields for multichat), a state directory
+that is a symlink, a free loopback port. It runs once without secrets, once without the
+secrets directory, once with every secret, once per secret alone, and each time waits for
+the health URL, fetches every overlay path and page without a token, sends SIGTERM and
+expects the plugin gone within 10 s with exit status 0 or 143 and nothing left listening.
+Then it sends SIGTERM in the first moments of a start (8 offsets up to 120 ms) and expects a
+quiet end, and checks the refusals every entry point shares. `CONTRACT_KEEP=1` leaves the
+scratch directories (settings, the plugin's log, its state) in `$TMPDIR` for a look.
 
 To start one by hand without the script, set the nine variables of the contract yourself:
 

@@ -63,6 +63,49 @@ in
         unset "$inherited"
       done
 
+      # ---- EventSub: all of it, or none of it ----
+      # Alerts, the follow gate and chat replies need the three form fields
+      # together, and the two Twitch secrets belong to them. A part of that
+      # set would start a multichat that answers its health URL and shows no
+      # alert, with nothing in the dashboard to say why. So a part is refused
+      # here, with the one line that names what is missing. (All three fields
+      # without the secrets is NOT refused: a plugin starts with no secret
+      # set, and multichat then says in its log that it skips EventSub.)
+      #
+      # "Set" is the same for the check and for settings.json below: the
+      # value with the white space around it removed is not empty.
+      client="$(setting '.twitchClientId | gsub("^\\s+|\\s+$"; "")')"
+      login="$(setting '.twitchLogin | gsub("^\\s+|\\s+$"; "")')"
+      broadcaster="$(setting '.twitchBroadcasterId | gsub("^\\s+|\\s+$"; "")')"
+      missing=()
+      [ -n "$client" ] || missing+=(twitchClientId)
+      [ -n "$login" ] || missing+=(twitchLogin)
+      [ -n "$broadcaster" ] || missing+=(twitchBroadcasterId)
+      case "''${#missing[@]}" in
+        0)
+          # The id names files in the state directory (the refresh token, and
+          # what the app keeps per channel) and an environment variable.
+          if ! [[ "$broadcaster" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+            die "twitchBroadcasterId is not a Twitch user id (1 to 64 letters, digits, - and _: the number that multichat login prints)"
+          fi
+          ;;
+        3)
+          saved=()
+          for key in twitch-client-secret twitch-refresh-token; do
+            if secret_file "$key" >/dev/null; then
+              saved+=("$key")
+            fi
+          done
+          case "''${#saved[@]}" in
+            0) ;;
+            1) die "the secret ''${saved[0]} is saved but twitchClientId, twitchLogin and twitchBroadcasterId are empty: set all three (EventSub needs them), or remove the secret to run without alerts" ;;
+            *) die "the secrets ''${saved[0]} and ''${saved[1]} are saved but twitchClientId, twitchLogin and twitchBroadcasterId are empty: set all three (EventSub needs them), or remove the secrets to run without alerts" ;;
+          esac
+          ;;
+        1) die "EventSub is half configured: ''${missing[0]} is not set (set twitchClientId, twitchLogin and twitchBroadcasterId together, or clear all three to run without alerts)" ;;
+        *) die "EventSub is half configured: ''${missing[0]} and ''${missing[1]} are not set (set twitchClientId, twitchLogin and twitchBroadcasterId together, or clear all three to run without alerts)" ;;
+      esac
+
       # ---- settings.json ----
       # Generated from the form fields, then the free-form `config` object is
       # merged over it (jq's `*`: objects merge key by key, anything else is
@@ -75,7 +118,8 @@ in
       # After the merge host and port are forced back: where the plugin listens
       # is mailroom's decision (PORT and HOST below override the file as well).
       settings_file="$MAILROOM_PLUGIN_RUNTIME/settings.json"
-      render "$settings_file" --arg host "$MAILROOM_PLUGIN_HOST" --argjson port "$MAILROOM_PLUGIN_PORT" '
+      render "$settings_file" --arg host "$MAILROOM_PLUGIN_HOST" --argjson port "$MAILROOM_PLUGIN_PORT" \
+        --arg client "$client" --arg login "$login" --arg broadcaster "$broadcaster" '
         def at(k; f): if type == "object" and has(k) then .[k] |= f else . end;
         def drop(k): if type == "object" then del(.[k]) else . end;
         def each(f): if type == "array" then map(f) else . end;
@@ -90,14 +134,11 @@ in
            | at("youtube"; drop("apiKey"))
            | at("integrations"; drop("callbackToken") | at("subscribers"; each(drop("token"))))
            | at("channelPoints"; drop("overlayToken"))) as $config
-        | ($s.twitchClientId | text) as $client
-        | ($s.twitchLogin | text) as $login
-        | ($s.twitchBroadcasterId | text) as $broadcaster
         | {
             server: {host: $host, port: $port, controlAccess: $s.controlAccess},
             twitch: (
               {channels: ($s.twitchChannels | texts)}
-              + (if $client != "" and $login != "" and $broadcaster != ""
+              + (if $client != ""
                  then {eventsub: {clientId: $client, channels: [{login: $login, broadcasterId: $broadcaster}]}}
                  else {} end)
             ),
@@ -108,11 +149,6 @@ in
         | . * $config
         | .server = ((.server | if type == "object" then . else {} end) + {host: $host, port: $port})
       ' "$PLUGIN_SETTINGS"
-
-      case "$(setting '[.twitchClientId, .twitchLogin, .twitchBroadcasterId] | map(select(test("\\S"))) | length')" in
-        0 | 3) ;;
-        *) log "twitchClientId, twitchLogin and twitchBroadcasterId are not all set: no EventSub channel is generated (alerts, the follow gate and replies stay off unless config supplies twitch.eventsub)" ;;
-      esac
 
       # ---- secrets ----
       # multichat reads its secrets from the environment only. Each variable is
@@ -141,32 +177,29 @@ in
       # removed, so the same token saved again with a trailing newline is not
       # a replacement. Both files are written through a rename: a power cut
       # cannot leave half a token.
-      broadcaster="$(setting '.twitchBroadcasterId | gsub("^\\s+|\\s+$"; "")')"
-      if seed="$(secret_file twitch-refresh-token)"; then
-        if [ -z "$broadcaster" ]; then
-          log "the twitch-refresh-token secret is set but twitchBroadcasterId is empty: the seed is not installed (the id names the token's file)"
-        elif ! [[ "$broadcaster" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
-          log "twitchBroadcasterId is not a Twitch user id (letters, digits, - and _ only): the seed is not installed"
-        else
-          token_state="$MAILROOM_PLUGIN_STATE/twitch-refresh-$broadcaster"
-          token="$(tr -d '[:space:]' <"$seed" 2>/dev/null || true)"
-          if [ -n "$token" ]; then
-            want="$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)"
-            seen="$(cat "$token_state.seed" 2>/dev/null || true)"
-            if [ ! -s "$token_state" ] || { [ -n "$seen" ] && [ "$seen" != "$want" ]; }; then
-              install -m600 "$seed" "$token_state.new" && mv -f "$token_state.new" "$token_state"
-            fi
-            if [ "$seen" != "$want" ]; then
-              printf '%s\n' "$want" >"$token_state.seed.new" && mv -f "$token_state.seed.new" "$token_state.seed"
-            fi
-            # Also handed to the app: its fallback when the state file turns
-            # out unreadable, or Twitch rejects the persisted token. The name
-            # mirrors twitchSeedEnvVar in multichat's src/twitchauth.ts: every
-            # run of other characters in the id becomes one "_".
-            export "MULTICHAT_TWITCH_SEED_$(printf '%s' "$broadcaster" | sed -E 's/[^A-Za-z0-9]+/_/g')=$token"
+      #
+      # The broadcaster id names the token's file. With the secret set it is
+      # set and is an id: the EventSub check above refused everything else
+      # (the test for it here is the same guarantee, kept next to its use).
+      if [ -n "$broadcaster" ] && seed="$(secret_file twitch-refresh-token)"; then
+        token_state="$MAILROOM_PLUGIN_STATE/twitch-refresh-$broadcaster"
+        token="$(tr -d '[:space:]' <"$seed" 2>/dev/null || true)"
+        if [ -n "$token" ]; then
+          want="$(printf '%s' "$token" | sha256sum | cut -d' ' -f1)"
+          seen="$(cat "$token_state.seed" 2>/dev/null || true)"
+          if [ ! -s "$token_state" ] || { [ -n "$seen" ] && [ "$seen" != "$want" ]; }; then
+            install -m600 "$seed" "$token_state.new" && mv -f "$token_state.new" "$token_state"
           fi
-          unset token want seen
+          if [ "$seen" != "$want" ]; then
+            printf '%s\n' "$want" >"$token_state.seed.new" && mv -f "$token_state.seed.new" "$token_state.seed"
+          fi
+          # Also handed to the app: its fallback when the state file turns
+          # out unreadable, or Twitch rejects the persisted token. The name
+          # mirrors twitchSeedEnvVar in multichat's src/twitchauth.ts: every
+          # run of other characters in the id becomes one "_".
+          export "MULTICHAT_TWITCH_SEED_$(printf '%s' "$broadcaster" | sed -E 's/[^A-Za-z0-9]+/_/g')=$token"
         fi
+        unset token want seen
       fi
 
       # ---- the server ----

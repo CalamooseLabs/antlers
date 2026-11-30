@@ -74,6 +74,18 @@
     # a packaging mistake, reported as one. (An `exec` that succeeds never
     # comes back here; one that fails leaves a status that is not 0.)
     trap 'if [ "$?" -eq 0 ]; then log "the entry point ended without starting the server"; exit 78; fi' EXIT
+    # A signal that ends this shell BEFORE the server replaced it is not that
+    # mistake: a Stop or Restart pressed right after Start. bash runs the EXIT
+    # trap on a fatal signal too, with "$?" still 0, and would leave the line
+    # above in the plugin's log. So each handler drops the EXIT trap and
+    # itself, then sends the shell the same signal again: it dies OF the
+    # signal (status 143 for SIGTERM, which is how a stopped unit ends) and
+    # says nothing. `exec` puts the server back on the default handlers.
+    for plugin_signal in TERM INT HUP QUIT; do
+      # shellcheck disable=SC2064  # expanded now, on purpose: each handler names its own signal
+      trap "trap - EXIT $plugin_signal; kill -s $plugin_signal \$\$" "$plugin_signal"
+    done
+    unset plugin_signal
 
     if [ "''${MAILROOM_PLUGIN_API:-}" != 1 ]; then
       die "MAILROOM_PLUGIN_API is \"''${MAILROOM_PLUGIN_API:-}\", this package speaks plugin API 1 (mailroom starts it, with the variables of the plugin contract)"
@@ -148,7 +160,7 @@
     PLUGIN_SETTINGS="$MAILROOM_PLUGIN_RUNTIME/plugin-settings.json"
     render "$PLUGIN_SETTINGS" -n --slurpfile manifest "$PLUGIN_MANIFEST" --slurpfile given "$MAILROOM_PLUGIN_SETTINGS" '
       def fits($f):
-        if $f.type == "string" or $f.type == "text" then type == "string"
+        if $f.type == "string" then type == "string"
         elif $f.type == "number" then
           type == "number" and ($f.min == null or . >= $f.min) and ($f.max == null or . <= $f.max)
         elif $f.type == "boolean" then type == "boolean"
@@ -156,7 +168,7 @@
         elif $f.type == "list" then type == "array" and all(.[]; type == "string")
         else true end;
       def expected($f):
-        if $f.type == "string" or $f.type == "text" then "a string"
+        if $f.type == "string" then "a string"
         elif $f.type == "number" then
           "a number"
           + (if $f.min != null then " of at least \($f.min)" else "" end)
