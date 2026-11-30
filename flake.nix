@@ -3,11 +3,30 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    # The two apps behind the mailroom plugins that do not live in this
+    # repository (flakes/mailroom-plugins). Both are public and both are built
+    # against antlers' nixpkgs, so a plugin has ONE deno / python in its
+    # closure whatever the upstream locks say.
+    multichat = {
+      url = "github:The-Company-Inc-Nerds/multichat";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+    chat-cards = {
+      url = "github:The-Company-Inc-Nerds/chat-cards";
+      inputs.nixpkgs.follows = "nixpkgs";
+      # chat-cards takes antlers for its dev shell only (the `vibe` launcher).
+      # Following "" points that input back at this flake instead of locking a
+      # second, older antlers: no cycle in the lock, nothing more to fetch.
+      inputs.antlers.follows = "";
+    };
   };
 
   outputs = {
     self,
     nixpkgs,
+    multichat,
+    chat-cards,
     ...
   }: let
     system = "x86_64-linux";
@@ -101,6 +120,44 @@
     # of config, like mkVibeWrapper / mkMoosefetch.
     mkCalmanSony = pkgs.callPackage ./flakes/calman-sony/package.nix {};
     calman-sony = mkCalmanSony {};
+
+    # mailroom plugins — the mini servers mailroom's dashboard installs and runs
+    # beside it on the stream box (multichat, chat-cards, cobblemon-overlay).
+    # Returns { catalogue; packages; … }: one `mailroom-plugin-<id>` package per
+    # entry of flakes/mailroom-plugins/catalogue.nix, each a store path with
+    # bin/mailroom-plugin (the plugin contract's entry point) and its manifest.
+    # The two apps that live elsewhere come in as flake inputs, built against
+    # this flake's nixpkgs. The LIST mailroom reads is the separate, pure
+    # `mailroomPlugins` output below.
+    mailroom-plugins = import ./flakes/mailroom-plugins {
+      inherit pkgs;
+      inherit (pkgs) lib;
+      multichatSrc = multichat.packages.${system}.default;
+      chatCardsPkg = chat-cards.packages.${system}.chat-cards;
+      cobblemonOverlay = cobblemon-overlay;
+    };
+
+    # One `mailroom-plugin-<id>-contract` check: the built plugin is started
+    # the way mailroom's unit starts it (tests/contract.sh: the contract's
+    # variables and nothing else, a symlinked state directory, a free loopback
+    # port), its health URL and every page of its manifest must answer, and
+    # SIGTERM must end it; then the plugin's own tests/<id>.sh adds what only
+    # that plugin does. The build sandbox has loopback and no other network, so
+    # a plugin that needs the Internet to START fails here. `env` carries
+    # contract.sh's knobs (CONTRACT_SETTINGS, CONTRACT_AUTH_SECRET).
+    mailroomPluginContract = id: env:
+      pkgs.runCommand "mailroom-plugin-${id}-contract" ({
+          nativeBuildInputs = [pkgs.curl pkgs.jq];
+          plugin = mailroom-plugins.byId.${id};
+          tests = ./flakes/mailroom-plugins/tests;
+        }
+        // env) ''
+        export HOME="$TMPDIR/home"
+        mkdir -p "$HOME"
+        bash "$tests/contract.sh" "$plugin"
+        bash "$tests/${id}.sh" "$plugin"
+        touch $out
+      '';
   in {
     # ---- Buildable packages: `nix build .#zed-editor`, `nix run .#zed-editor` ----
     packages.${system} =
@@ -115,7 +172,22 @@
         thecompanyinc-doc-wizard = legal.docWizard;
         default = zed-editor;
       }
-      // scripts;
+      // scripts
+      # mailroom-plugin-multichat, -chat-cards, -cobblemon-overlay: what
+      # mailroom builds when a plugin is installed from its dashboard.
+      // mailroom-plugins.packages;
+
+    # ---- The mailroom plugin catalogue: `nix eval --json .#.mailroomPlugins` ----
+    # What mailroom's dashboard lists as available plugins. PURE DATA, imported
+    # straight from its file: this attribute must never come to depend on
+    # `pkgs`, on nixpkgs' `lib` or on any input, because mailroom evaluates it
+    # on the stream box at every "Refresh list", and as long as it is pure that
+    # fetches nothing but antlers itself (flake inputs are fetched lazily).
+    # Read it with the LEADING DOT, `<flake>#.mailroomPlugins`: without it nix
+    # first looks for packages.<system>.mailroomPlugins, which forces nixpkgs.
+    # (`nix flake check` prints "unknown flake output" for it, as it does for
+    # homeManagerModules. That is expected.)
+    mailroomPlugins = import ./flakes/mailroom-plugins/catalogue.nix;
 
     # ---- Checks: `nix flake check` runs these alongside building every output ----
     # Offline Deno unit/integration tests for vibe-server. The app has ZERO
@@ -449,6 +521,196 @@
           bash ${t + "/scenarios.sh"}
           touch $out
         '';
+
+      # ---- mailroom plugins (flakes/mailroom-plugins) ----
+      # The catalogue mailroom reads, checked the way mailroom will judge it,
+      # plus what only this flake can know:
+      #   1. every manifest satisfies the rules of mailroomd's validator
+      #      (tests/catalogue.jq mirrors its limits) and the document stays
+      #      under mailroom's 512 KiB;
+      #   2. every `attr` names a package of this flake;
+      #   3. each package's share/mailroom-plugin/manifest.json IS its catalogue
+      #      entry;
+      #   4. each `version` is what the package is built from. catalogue.nix is
+      #      pure data and cannot compute a version, so this check does, and
+      #      says what to write: mailroom offers "Update" only when a version
+      #      changes, so a stale one hides a new build from every installed
+      #      plugin.
+      mailroom-plugins-catalogue = let
+        inherit (mailroom-plugins) byId packages;
+        # "<upstream version>+<first 7 characters of the locked revision>", or
+        # null for an input without a revision (a `path:` override while
+        # developing): nothing to compare with then.
+        fromInput = input: package:
+          if input ? rev
+          then "${package.version}+${builtins.substring 0 7 input.rev}"
+          else null;
+      in
+        pkgs.runCommand "mailroom-plugins-catalogue" {
+          nativeBuildInputs = [pkgs.jq];
+          # The flake OUTPUT, as `nix eval --json .#.mailroomPlugins` prints it.
+          catalogue = builtins.toJSON self.mailroomPlugins;
+          passAsFile = ["catalogue"];
+          rules = ./flakes/mailroom-plugins/tests/catalogue.jq;
+          # id -> the built package's manifest, or null when no package of this
+          # flake carries the entry's `attr`.
+          manifests = builtins.toJSON (builtins.mapAttrs (_: manifest:
+            if packages ? ${manifest.attr}
+            then "${packages.${manifest.attr}}/share/mailroom-plugin/manifest.json"
+            else null)
+          self.mailroomPlugins.plugins);
+          versions = builtins.toJSON {
+            multichat = fromInput multichat multichat.packages.${system}.default;
+            chat-cards = fromInput chat-cards chat-cards.packages.${system}.chat-cards;
+          };
+          # cobblemon-overlay lives in this repository: its version is the
+          # package's plus a hand-kept counter, and plugins/cobblemon-overlay.nix
+          # records what the counter was last raised for.
+          cobblemon = builtins.toJSON {
+            package = cobblemon-overlay.version;
+            inherit (byId.cobblemon-overlay) released current;
+          };
+        } ''
+          problems=0
+          problem() {
+            echo "mailroom-plugins-catalogue: $*" >&2
+            problems=$((problems + 1))
+          }
+
+          # 1. mailroom's rules, and its size limit for the document.
+          while IFS= read -r line; do
+            problem "$line"
+          done < <(jq -r -f "$rules" "$cataloguePath")
+          size=$(wc -c <"$cataloguePath")
+          [ "$size" -le 524288 ] || problem "the catalogue is $size bytes as JSON, mailroom reads at most 524288"
+
+          for id in $(jq -r '.plugins | keys[]' "$cataloguePath"); do
+            attr=$(jq -r --arg id "$id" '.plugins[$id].attr' "$cataloguePath")
+            manifest=$(jq -r --arg id "$id" '.[$id] // ""' <<<"$manifests")
+
+            # 2. the package exists.
+            if [ -z "$manifest" ]; then
+              problem "$id: packages.${system} has no \"$attr\" (flakes/mailroom-plugins/default.nix builds one per catalogue entry)"
+              continue
+            fi
+
+            # 3. the installed manifest is the catalogue entry.
+            if ! jq -e --arg id "$id" --slurpfile built "$manifest" '.plugins[$id] == $built[0]' "$cataloguePath" >/dev/null; then
+              problem "$id: $manifest differs from the catalogue entry"
+            fi
+          done
+
+          # 4. versions.
+          for id in $(jq -r 'keys[]' <<<"$versions"); do
+            want=$(jq -r --arg id "$id" '.[$id] // ""' <<<"$versions")
+            have=$(jq -r --arg id "$id" '.plugins[$id].version' "$cataloguePath")
+            if [ -z "$want" ]; then
+              echo "note: the $id input has no revision (a path: override?), its version \"$have\" is not checked"
+            elif [ "$have" != "$want" ]; then
+              problem "$id: version is \"$have\" but the locked input builds \"$want\": write version = \"$want\"; in flakes/mailroom-plugins/catalogue.nix"
+            fi
+          done
+
+          have=$(jq -r '.plugins["cobblemon-overlay"].version' "$cataloguePath")
+          package=$(jq -r .package <<<"$cobblemon")
+          counter=''${have#"$package+"}
+          if [ "$counter" = "$have" ] || ! [[ "$counter" =~ ^[1-9][0-9]*$ ]]; then
+            problem "cobblemon-overlay: version is \"$have\", it must be \"$package+<counter>\" (the version of flakes/cobblemon-overlay/package.nix, then a whole number)"
+          elif [ "$(jq -r .released.version <<<"$cobblemon")" != "$have" ]; then
+            problem "cobblemon-overlay: catalogue.nix says version \"$have\", \`released.version\` in flakes/mailroom-plugins/plugins/cobblemon-overlay.nix says \"$(jq -r .released.version <<<"$cobblemon")\": they move together"
+          elif ! jq -e '.released.app == .current.app and .released.sprites == .current.sprites' <<<"$cobblemon" >/dev/null; then
+            problem "cobblemon-overlay: flakes/cobblemon-overlay/app/src or sprites changed since version \"$have\" was given. Raise the counter: write version = \"$package+$((counter + 1))\"; in flakes/mailroom-plugins/catalogue.nix, and in plugins/cobblemon-overlay.nix: released = { version = \"$package+$((counter + 1))\"; app = \"$(jq -r .current.app <<<"$cobblemon")\"; sprites = \"$(jq -r .current.sprites <<<"$cobblemon")\"; };"
+          fi
+
+          if [ "$problems" -gt 0 ]; then
+            echo "mailroom-plugins-catalogue: $problems problem(s)" >&2
+            exit 1
+          fi
+          jq -r '.plugins | to_entries[] | "ok   \(.key) \(.value.version) (\(.value.attr))"' "$cataloguePath"
+          touch $out
+        '';
+
+      # The purity guard. `mailroomPlugins` must evaluate without nixpkgs or any
+      # other input (see the output's comment), and the way to lose that is an
+      # innocent edit to catalogue.nix: a `lib.` helper, an `import ../x.nix`.
+      # So the file is evaluated ALONE here: copied out of the tree, with an
+      # empty NIX_PATH, by a nix that has no store to fetch into and no network
+      # to fetch from. `--strict --json` also refuses anything that is not data
+      # (a function left in the result). The outcome must equal the flake output.
+      mailroom-plugins-pure =
+        pkgs.runCommand "mailroom-plugins-pure" {
+          nativeBuildInputs = [pkgs.jq];
+          flakeOutput = builtins.toJSON self.mailroomPlugins;
+          passAsFile = ["flakeOutput"];
+        } ''
+          mkdir alone
+          cp ${./flakes/mailroom-plugins/catalogue.nix} alone/catalogue.nix
+          export HOME="$TMPDIR/home" NIX_PATH=
+          mkdir -p "$HOME"
+          # By path, not through nativeBuildInputs: that would pull the `dev`
+          # output of every nix library into the check for one program.
+          ${pkgs.nix}/bin/nix-instantiate --eval --strict --json --store dummy:// \
+            --option experimental-features "" alone/catalogue.nix >alone.json
+          jq -e '.schema == 1 and (.plugins | length) >= 1' alone.json >/dev/null
+          if ! jq -e --slurpfile flake "$flakeOutputPath" '. == $flake[0]' alone.json >/dev/null; then
+            echo "the mailroomPlugins output is not what catalogue.nix evaluates to on its own" >&2
+            exit 1
+          fi
+          touch $out
+        '';
+
+      # The three plugins, each driven through the contract on loopback.
+      # multichat installs no SIGTERM handler in a minimal configuration, so
+      # "ended" there means exit status 143; contract.sh accepts 0 and 143.
+      #
+      # Its Twitch refresh-token seed logic is a copy of the start script of
+      # multichat's OWN NixOS module. MULTICHAT_UPSTREAM_START is that script,
+      # rendered from the input's module for one channel with a seed file and a
+      # stand-in for the app that records the seed it is handed; tests/multichat.sh
+      # runs every case through both and compares what they leave behind, so a
+      # change to the original fails this check instead of drifting unnoticed.
+      mailroom-plugin-multichat-contract = mailroomPluginContract "multichat" {
+        MULTICHAT_UPSTREAM_START = let
+          stub = pkgs.writeShellScriptBin "multichat" ''
+            printenv MULTICHAT_TWITCH_SEED_42 > "$STATE_DIRECTORY/exported" || true
+          '';
+          sys = nixpkgs.lib.nixosSystem {
+            inherit system;
+            modules = [
+              multichat.nixosModules.default
+              {
+                boot.isContainer = true;
+                system.stateVersion = "24.11";
+                services.multichat = {
+                  enable = true;
+                  package = stub;
+                  twitch.eventsub = {
+                    clientId = "client-id";
+                    clientSecretFile = "/unused/client-secret";
+                    channels = [
+                      {
+                        login = "demo";
+                        broadcasterId = "42";
+                        refreshTokenFile = "/unused/refresh-token";
+                      }
+                    ];
+                  };
+                };
+              }
+            ];
+          };
+        in
+          # (NixOS renders the path of a unit's `script` with a trailing space.)
+          pkgs.lib.removeSuffix " " sys.config.systemd.services.multichat.serviceConfig.ExecStart;
+      };
+      # chat-cards refuses to start without a CardSight key unless mock mode is
+      # on, so the generic run sets mock; its own test covers the refusal and a
+      # start with a key. With the `token` secret set its pages ask for it.
+      mailroom-plugin-chat-cards-contract = mailroomPluginContract "chat-cards" {
+        CONTRACT_SETTINGS = pkgs.writeText "chat-cards-contract-settings.json" (builtins.toJSON {mock = true;});
+        CONTRACT_AUTH_SECRET = "token";
+      };
+      mailroom-plugin-cobblemon-overlay-contract = mailroomPluginContract "cobblemon-overlay" {};
     };
 
     # ---- Parameterized builders for downstream flakes that need custom config ----

@@ -24,9 +24,14 @@ there is a single source of truth and no per-package flakes to keep in sync.
 | `vibe-server/` | `nixosModules.vibe-server`          | NixOS module: `services.vibe-server` (browser session manager; import with `vibe` to inherit its pins) |
 | `cobblemon-overlay/` | `packages.<system>.cobblemon-overlay` | OBS stream-overlay Deno web service for The Cobblemon Initiative — ingests the mod's streamsync pushes (`POST /ingest`, wire protocol v1), tracks hardcore attempts + the cemetery memorial, and serves transparent SSE-live overlay pages with bundled pokesprite box icons; also `overlays.default.cobblemon-overlay` |
 | `cobblemon-overlay/` | `nixosModules.cobblemon-overlay`    | NixOS service module (`services.cobblemon-overlay`) whose `ExecStart` is the package above (hardened unit, LoadCredential-staged ingest token, source-restricted firewall knobs) |
+| `cobblemon-overlay/` | `packages.<system>.cobblemon-overlay.sprites` | the trimmed box sprites alone (`passthru.sprites`), for a consumer that runs the app with `deno run` and does not want the compiled binary |
 | `proton-secrets/` | `packages.<system>.proton-secrets` | headless wrapper CLI around Proton Pass `pass-cli` (fixed session dir + `fs` key provider; `login`/`status`/`resolve`/`doctor`/`repair`/`refresh`); carries the fetch engine `proton-secrets-fetch` as `passthru.fetch`; also `apps.<system>.proton-secrets` + `overlays.default.proton-secrets` |
 | `proton-secrets/` | `packages.<system>.proton-pass-cli` | re-export of nixpkgs' `proton-pass-cli` (UNFREE — needs a paid Proton plan + allowUnfree) |
 | `proton-secrets/` | `nixosModules.proton-secrets`       | NixOS module: `services.proton-secrets` — agenix-shaped secrets from Proton Pass in a ramfs (`/run/proton-secrets`): fetched at activation, by a boot-time unit that retries until Proton answers, and optionally restored from a sealed last-known-good cache — see [below](#proton-secrets-servicesproton-secrets) |
+| `mailroom-plugins/` | `mailroomPlugins` (top-level, pure data) | the catalogue of mailroom plugins: `{ schema = 1; plugins.<id> = <manifest>; }`, what mailroom's dashboard lists as available. Read it with `nix eval --json <flake>#.mailroomPlugins` (leading dot) — see [below](#mailroom-plugins) |
+| `mailroom-plugins/` | `packages.<system>.mailroom-plugin-multichat` | the multichat plugin (Twitch + YouTube chat, alerts, the giveaway reel): `bin/mailroom-plugin` runs deno on the `multichat` input's sources |
+| `mailroom-plugins/` | `packages.<system>.mailroom-plugin-chat-cards` | the chat-cards plugin (phone card scanner + pack-reveal overlay): `bin/mailroom-plugin` runs the `chat-cards` input's server |
+| `mailroom-plugins/` | `packages.<system>.mailroom-plugin-cobblemon-overlay` | the cobblemon-overlay plugin: `bin/mailroom-plugin` runs deno on `cobblemon-overlay/app` with the trimmed sprites |
 
 Consume from the root flake:
 
@@ -49,6 +54,41 @@ inputs.antlers.url = "github:CalamooseLabs/antlers";
 1. Create `flakes/<name>/package.nix` as a `{ <deps>, ... }: <derivation>` function.
 2. Wire it into the root `flake.nix`: `packages.${system}.<name> = pkgs.callPackage ./flakes/<name>/package.nix {};` (add an `apps`/overlay entry if it is runnable).
 3. `git add` the new file (untracked `.nix` files are invisible to flake evaluation), then `nix flake check`.
+
+## mailroom plugins
+
+[mailroom](https://github.com/CalamooseLabs/mailroom) runs mini servers beside itself on the
+stream box and manages them from its dashboard: install, settings and secrets, start, stop,
+update, remove, without a `nixos-rebuild`. antlers supplies the list and the packages;
+`mailroom-plugins/README.md` is the full reference (the contract, the manifest, how to add
+and test one).
+
+- **The list** is the top-level flake output `mailroomPlugins`, imported straight from
+  `mailroom-plugins/catalogue.nix`. It is pure data and must stay so: mailroom evaluates it
+  with `nix eval --json '<antlers>#.mailroomPlugins'` at every "Refresh list", and as long
+  as it touches neither `pkgs` nor an input, that fetches nothing but antlers. The leading
+  dot matters (without it nix looks under `packages.<system>` first, which forces nixpkgs).
+  `nix flake check` prints "unknown flake output 'mailroomPlugins'"; that is expected.
+- **A plugin package** (`mailroom-plugin-<id>`) is a store path with `bin/mailroom-plugin`
+  and `share/mailroom-plugin/manifest.json`. mailroom starts the entry point with the
+  `MAILROOM_PLUGIN_*` variables (id, host, port, a settings JSON, a secrets directory, state,
+  runtime and cache directories); it runs in the foreground and ends on SIGTERM. It must run
+  from its store path alone: no NixOS module, nothing in `/etc`, no nix-ld. The Deno apps are
+  therefore run with `deno run` on their sources.
+- **`mkPlugin`** (`mailroom-plugins/lib.nix`) builds one from a manifest and the bash body
+  that starts the app. Its shared prelude checks the contract, lays the settings over the
+  manifest's defaults, and refuses to start (exit status 78, one line) when something is the
+  operator's to correct.
+- **Versions** in the catalogue are written by hand, because the file is pure, and checked:
+  `checks.<system>.mailroom-plugins-catalogue` fails with the line to write when one no
+  longer matches what the package is built from. After `nix flake update multichat` (or
+  `chat-cards`), and after a change to `cobblemon-overlay/app/src`, run it.
+
+```sh
+nix eval --json .#.mailroomPlugins | jq '.plugins | keys'
+nix build .#mailroom-plugin-multichat
+nix build .#checks.x86_64-linux.mailroom-plugin-multichat-contract -L
+```
 
 ## proton-secrets (`services.proton-secrets`)
 
