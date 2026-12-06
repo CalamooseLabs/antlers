@@ -79,14 +79,19 @@ and test one).
   that starts the app. Its shared prelude checks the contract, lays the settings over the
   manifest's defaults, and refuses to start (exit status 78, one line) when something is the
   operator's to correct.
-- **Versions** in the catalogue decide whether mailroom offers "Update". For multichat and
-  chat-cards the catalogue computes `<upstream version>+<7 characters of the locked
-  revision>` by itself: it reads the revision from `flake.lock` as text, which keeps the file
-  pure and moves the version with every `nix flake update multichat` (or `chat-cards`). The
-  upstream version, and cobblemon-overlay's counter, are written by hand:
+- **Versions** in the catalogue decide whether mailroom offers "Update". A version is
+  `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.99b94a`. For
+  multichat and chat-cards the catalogue reads the 7 characters of the locked revision from
+  `flake.lock` as text, which keeps the file pure and moves the version with every
+  `nix flake update multichat` (or `chat-cards`). `<built>` is computed too, from the files
+  a plugin package is built from (`mailroom-plugins/lib.nix`, `default.nix`, its
+  `plugins/<id>.nix`) and from what the lock pins for nixpkgs and the app: a fix to an entry
+  point and a `nix flake update nixpkgs` show as an update on every box by themselves
+  (`checks.<system>.mailroom-plugins-versions` tests it). The upstream version, and
+  cobblemon-overlay's counter, are written by hand:
   `checks.<system>.mailroom-plugins-catalogue` fails with the line to write when one no
   longer matches what the package is built from. Run it after a flake update of either input
-  and after a change to `cobblemon-overlay/app/src`.
+  and after a change to `cobblemon-overlay/app/src` or `sprites`.
 - **An overlay's `name` is its identity in OBS.** Renaming one in a later version deletes the
   operator's layout for it; the same check holds the names against
   `mailroom-plugins/tests/released-overlays.json`.

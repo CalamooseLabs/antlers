@@ -11,7 +11,8 @@
 # for `pkgs` or `lib`, every refresh downloads nixpkgs. The
 # `mailroom-plugins-pure` check evaluates this file ALONE to keep it that way;
 # the few helpers below are therefore plain functions over attribute sets.
-# The one file it reads is this flake's own flake.lock, as text (see VERSIONS).
+# The files it reads are files of this flake, as bytes and never as code: its
+# flake.lock, and the files a plugin package is built from (see VERSIONS).
 #
 # The rules a manifest must satisfy (lengths, patterns, ranges) are mailroomd's
 # `validate_catalogue`; the `mailroom-plugins-catalogue` check mirrors them, so
@@ -22,9 +23,13 @@
 # own `id` (equal to its attribute name) because the installed manifest must
 # name the plugin it belongs to.
 #
-# VERSIONS. mailroom offers "Update" when the catalogue's `version` differs
-# from the installed one, so a version must change whenever what the package
-# builds changes:
+# VERSIONS. mailroom offers "Update" when the catalogue's entry differs from
+# the installed manifest, and a build that changed nothing in the manifest but
+# its `version` is seen only through that. So a version must change whenever
+# what the package builds changes. Every version ends in ".<built>": 6
+# characters computed below from the files of this repository the package is
+# built from (lib.nix, default.nix, plugins/<id>.nix) and from what flake.lock
+# pins for it (nixpkgs, the app's input). In front of it:
 #   multichat, chat-cards  "<upstream version>+<first 7 characters of the
 #                          revision the input is locked to>". The revision
 #                          part is read from flake.lock (`lockedVersion`
@@ -35,9 +40,13 @@
 #                          write when the input's package no longer has it.
 #   cobblemon-overlay      "<version of flakes/cobblemon-overlay>+<counter>":
 #                          raise the counter with any change under
-#                          flakes/cobblemon-overlay/app/src or sprites, or to
-#                          plugins/cobblemon-overlay.nix. The same check says
-#                          so when the sources moved and the counter did not.
+#                          flakes/cobblemon-overlay/app/src or sprites
+#                          (directories, which this file does not read). The
+#                          same check says so when the sources moved and the
+#                          counter did not.
+# Nothing else is left to a hand: an edit to an entry point, to the prelude or
+# a `nix flake update nixpkgs` moves ".<built>" by itself. What no part of a
+# version follows is said at `built` below.
 #
 # FIRST VIEW AND `advanced`. mailroom's dashboard shows a plugin's settings
 # and secrets as one form and folds away the fields marked `advanced`. What
@@ -58,19 +67,84 @@ let
   # with it every "Refresh list" on the stream box.
   lock = builtins.fromJSON (builtins.readFile ../../flake.lock);
 
+  # The node of the lock an input of this flake is locked as.
+  rootInput = input: lock.nodes.${lock.root}.inputs.${input};
+
+  # resolve <an entry of a node's `inputs`>: the node it stands for. A string
+  # is a node's name. A list is a "follows": a path of input names that starts
+  # at the root flake, [] being the root flake itself.
+  resolve = ref:
+    if builtins.isList ref
+    then builtins.foldl' (node: name: resolve lock.nodes.${node}.inputs.${name}) lock.root ref
+    else ref;
+
+  # reach <node>: that node and every node its own inputs lead to: all the
+  # lock pins for it. The root flake (an input that follows "", as chat-cards'
+  # `antlers` does) is left out: it is not pinned, it is this tree.
+  reach = node:
+    if node == lock.root
+    then []
+    else [node] ++ builtins.concatMap (ref: reach (resolve ref)) (builtins.attrValues (lock.nodes.${node}.inputs or {}));
+
+  # built <plugin id> { files ? [], inputs ? [] }: the last part of every
+  # version: 6 characters that change when what the plugin package is built
+  # from changes, although nothing in its manifest did. mailroom shows
+  # "Update" for an installed plugin only when its catalogue entry differs
+  # from the installed manifest. Without this part a fix to an entry point or
+  # to the prelude, or a new deno from a `nix flake update nixpkgs`, would
+  # reach no box that has the plugin: no Update button, and "Install" answers
+  # that it is installed already.
+  #
+  # It is a hash over
+  #   - the bytes of ./lib.nix (mkPlugin and the prelude), ./default.nix (which
+  #     app a plugin is handed) and ./plugins/<id>.nix (the entry point), and
+  #     of `files`: more files of this repository the package is built from;
+  #   - what flake.lock pins for nixpkgs and for each of `inputs` (the plugin's
+  #     app), with everything those lead to.
+  # `builtins.hashFile` reads a file of this flake's own tree: it fetches
+  # nothing and puts nothing into the store (measured: the file evaluates
+  # under `--store dummy://`), so the list stays as cheap to read as before.
+  # A change to a comment in one of those files moves the version too. That
+  # costs an operator one "Update" that builds the same package again; the
+  # other way round costs a fix that never arrives.
+  #
+  # NOT followed, by this or any other part of a version: the few lines of the
+  # root flake.nix that build `pkgs` and hand the three apps to default.nix
+  # (flake.nix changes with every package of this repository, so hashing it
+  # would offer an update on every box for a new template). A change there
+  # that changes a plugin's build has to come with an edit to its
+  # plugins/<id>.nix. tests/versions.sh pins everything said here.
+  built = id: {
+    files ? [],
+    inputs ? [],
+  }:
+    builtins.substring 0 6 (builtins.hashString "sha256" (builtins.concatStringsSep "\n" (
+      map (builtins.hashFile "sha256") ([./lib.nix ./default.nix (./plugins + "/${id}.nix")] ++ files)
+      ++ map (node: builtins.toJSON (lock.nodes.${node}.locked or {}))
+      (builtins.concatMap (input: reach (rootInput input)) (["nixpkgs"] ++ inputs))
+    )));
+
   # lockedVersion <input> <upstream version>: the version of a plugin whose
-  # app is a flake input, "<upstream version>+<7 characters of its revision>".
-  # `nodes.root.inputs.<input>` names the input's node in the lock. An input
+  # app is a flake input of the plugin's own name,
+  # "<upstream version>+<7 characters of its revision>.<built>". An input
   # that is not locked to a revision (a `path:` lock while developing) reads
   # as "+unlocked": the list still evaluates, and the
   # `mailroom-plugins-catalogue` check refuses to pass with it.
   lockedVersion = input: upstream: let
-    locked = lock.nodes.${lock.nodes.root.inputs.${input}}.locked;
+    locked = lock.nodes.${rootInput input}.locked;
   in "${upstream}+${
     if locked ? rev
     then builtins.substring 0 7 locked.rev
     else "unlocked"
-  }";
+  }.${built input {inputs = [input];}}";
+
+  # countedVersion <plugin id> <"<package version>+<counter>"> <files>: the
+  # version of a plugin whose app lives in this repository,
+  # "<package version>+<counter>.<built>". The counter is raised by hand for
+  # what this file does not read (the app's source directories; the
+  # `mailroom-plugins-catalogue` check says when). `files` are the single
+  # files of the app's package the plugin is built from.
+  countedVersion = id: written: files: "${written}.${built id {inherit files;}}";
 
   # A settings field with every key mailroom knows, so an entry below only
   # states what differs. `default` must fit `type`.
@@ -191,7 +265,7 @@ in {
           advanced = true;
           type = "json";
           default = {};
-          help = "A JSON object merged over the generated settings.json: alerts, giveaway, integrations, channelPoints, youtube.dailyQuota and the rest of multichat's docs/configuration.md. Secrets are not read from here: key and token fields are dropped, use the secrets below. server.host and server.port always come from mailroom.";
+          help = "A JSON object merged over the generated settings.json: alerts, giveaway, integrations, channelPoints, youtube.dailyQuota and the rest of multichat's docs/configuration.md. Secrets are not read from here: key and token fields are dropped, use the secrets below. twitch.eventsub is not read from here either: EventSub listens on the one channel the three EventSub settings name. server.host and server.port always come from mailroom.";
           placeholder = "{\"giveaway\": {\"enabled\": true, \"channel\": \"thecompanyinc\"}}";
         })
       ];
@@ -464,7 +538,9 @@ in {
       name = "Cobblemon Overlay";
       summary = "Live party, badges, toasts and the graveyard for The Cobblemon Initiative.";
       description = "Takes the game state the Cobblemon Initiative mod pushes from the game PC (POST /ingest), keeps the hardcore attempt count and the memorial of fallen Pokemon across save resets, and serves transparent OBS pages that follow the game live: toasts for captures, losses, badges and whiteouts, the badge count with the level cap, and the graveyard scene, with box sprites served from the package. It also holds the queue of channel-point effects between multichat (this host only) and the mod. Without the ingest token anybody who reaches the port can push state, so set it or keep the port closed to all but the game PC.";
-      version = "1.0.0+1";
+      # package.nix: the plugin serves its `sprites` derivation (the trimmed
+      # icons) and carries its `version`.
+      version = countedVersion "cobblemon-overlay" "1.0.0+1" [../cobblemon-overlay/package.nix];
       homepage = "https://github.com/CalamooseLabs/antlers/tree/master/flakes/cobblemon-overlay";
       attr = "mailroom-plugin-cobblemon-overlay";
       api = 1;

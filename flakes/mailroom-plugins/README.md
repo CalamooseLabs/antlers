@@ -20,6 +20,8 @@ plugin is installed, and runs it in a sandboxed systemd unit under a user of its
 | `tests/contract.sh` | Drives a built plugin through the contract on loopback. |
 | `tests/<id>.sh` | What only that plugin does (sources `contract.sh`). |
 | `tests/catalogue.jq` | The rules a manifest must satisfy, mirroring mailroom's validator. |
+| `tests/numbers.nix` | The two of those rules that are about how a number is written, which jq cannot see. |
+| `tests/versions.sh` | Changes each thing a plugin package is built from and expects its version to move. |
 | `tests/released-overlays.json` | The overlay names each plugin has carried so far. A name that disappears fails the catalogue check. |
 | `tests/fixtures/` | Inputs of the tests, among them `<id>-contract-settings.json`: settings the generic contract run lays over a plugin's defaults. |
 
@@ -79,7 +81,7 @@ its log. Any other failure is restarted with back-off.
 multichat = {
   id = "multichat";              # equal to the attribute name
   name = "Multichat"; summary = "…"; description = "…";
-  version = lockedVersion "multichat" "0.1.0";   # "0.1.0+17296ea": mailroom offers "Update" when this differs from the installed one
+  version = lockedVersion "multichat" "0.1.0";   # "0.1.0+17296ea.99b94a": mailroom offers "Update" when the entry differs from the installed one
   homepage = "https://…";
   attr = "mailroom-plugin-multichat";   # the package of this flake that mailroom builds
   api = 1;
@@ -116,37 +118,52 @@ the manifest's `path` and cannot add a token to it, so such an overlay would sho
 refusal on program while the plugin reads "running". The contract check fetches every
 overlay with every secret set and expects 200.
 
-**The file is pure data and must stay that way.** It takes no arguments and imports nothing;
-the one file it reads is the flake's own `flake.lock`, as text (for versions, below).
-mailroom evaluates it on the stream box at every "Refresh list"; as long as it touches neither
-`pkgs`, nixpkgs' `lib` nor a flake input, that evaluation fetches nothing but antlers itself.
-Read it with the leading dot, `#.mailroomPlugins`: without it nix first looks for
-`packages.<system>.mailroomPlugins`, and that forces nixpkgs. Two checks guard this:
-`mailroom-plugins-pure` evaluates the file alone (with `flake.lock` beside it), and the flake
-output is that file imported directly, not something `default.nix` passes along.
+**The file is pure data and must stay that way.** It takes no arguments and imports nothing.
+What it reads are files of this flake, as bytes and never as code, for the versions (below):
+`flake.lock`, and the files a plugin package is built from. mailroom evaluates it on the
+stream box at every "Refresh list"; as long as it touches neither `pkgs`, nixpkgs' `lib` nor
+a flake input, that evaluation fetches nothing but antlers itself. Read it with the leading
+dot, `#.mailroomPlugins`: without it nix first looks for `packages.<system>.mailroomPlugins`,
+and that forces nixpkgs. Two things guard this: `mailroom-plugins-pure` evaluates the file
+from a copy of exactly the files it reads, with no store and no network, and the flake output
+is that file imported directly, not something `default.nix` passes along.
 
-**Versions.** mailroom offers "Update" when a plugin's `version` differs from the installed
-one, so it has to change whenever what the package builds changes:
+**Versions.** mailroom offers "Update" for an installed plugin when its entry in the list
+differs from the manifest it installed, and "Install" refuses a plugin that is installed
+already. A build that changed nothing else in the manifest reaches a box only through
+`version`, so a version has to change whenever what the package builds changes. Every version
+is `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.99b94a`:
 
-| Plugin | Version | Changes when |
+| Part | Plugins | Changes when |
 | --- | --- | --- |
-| `multichat`, `chat-cards` | `lockedVersion "<input>" "<upstream version>"`: `<upstream version>+<first 7 characters of the revision the input is locked to>` | by itself with `nix flake update multichat` (or `chat-cards`): `catalogue.nix` reads the revision from `flake.lock`. The upstream version is written by hand |
-| `cobblemon-overlay` | `<version of flakes/cobblemon-overlay>+<counter>` | you raise the counter: with any change under `flakes/cobblemon-overlay/app/src` or `sprites`, or to `plugins/cobblemon-overlay.nix` |
+| `<upstream version>+<first 7 characters of the revision the input is locked to>` | `multichat`, `chat-cards` (`lockedVersion "<input>" "<upstream version>"`) | by itself with `nix flake update multichat` (or `chat-cards`): `catalogue.nix` reads the revision from `flake.lock`. The upstream version is written by hand |
+| `<version of flakes/cobblemon-overlay>+<counter>` | `cobblemon-overlay` (`countedVersion`) | you raise the counter, with any change under `flakes/cobblemon-overlay/app/src` or `sprites` |
+| `.<built>`, 6 characters | all | by itself, with what the package is built from besides the app: `lib.nix` (the prelude), `default.nix`, the plugin's `plugins/<id>.nix`, what `flake.lock` pins for nixpkgs and for the app's input (with everything that input leads to), and for cobblemon-overlay `flakes/cobblemon-overlay/package.nix` (it builds the sprites) |
 
 The revision comes from `builtins.fromJSON (builtins.readFile ../../flake.lock)`, not from the
 flake's `inputs.<name>.rev`: reading the lock file fetches nothing, while asking the input
-for its revision downloads it, on the stream box, at every refresh.
+for its revision downloads it, on the stream box, at every refresh. `<built>` is a hash over
+the bytes of those files (`builtins.hashFile`, which reads a file of the flake's own tree and
+puts nothing into the store) and over the lock's entries. So a fix to an entry point or to
+the prelude, and a new deno or python from `nix flake update nixpkgs`, show as an update on
+every box that has the plugin, with no hand step. A change to a comment in one of those files
+does too: that costs an operator one "Update" that builds the same package.
 
 `nix build .#checks.x86_64-linux.mailroom-plugins-catalogue` fails when a hand-written part is
 stale and prints the line to write: the upstream version when the input's package has another
 one, the counter when cobblemon-overlay's app sources or sprites no longer match the
-fingerprints recorded as `released` in `plugins/cobblemon-overlay.nix`. A version that does
-not move hides a new build from every installed plugin.
+fingerprints recorded as `released` in `plugins/cobblemon-overlay.nix`.
+`mailroom-plugins-versions` (`tests/versions.sh`) changes each of the things above in a copy
+and expects the versions of exactly the plugins built from it to move.
 
-What a version does NOT follow: antlers' nixpkgs (a new deno or python under the same app),
-and, for multichat and chat-cards, a change to the entry point alone (`plugins/<id>.nix`,
-the prelude in `lib.nix`) while the input stays at its revision. mailroom shows no update for
-those; installing the plugin again builds it from the tree as it is.
+What no part of a version follows: the lines of the root `flake.nix` that build `pkgs` and
+hand the three apps to `default.nix`. (`flake.nix` changes with every package of this
+repository; hashing it would offer an update on every box for a new template.) A change
+there that changes what a plugin builds has to come with an edit to its `plugins/<id>.nix`.
+
+A file `catalogue.nix` comes to read has to be added to `mailroomPluginSources` in the root
+`flake.nix` and to `READS` in `tests/versions.sh`: the two checks that evaluate the catalogue
+alone see those files only.
 
 ## mkPlugin and the prelude
 
@@ -217,13 +234,13 @@ and a host list). The `--allow-env` list is read from that wrapper at build time
 with the input.
 
 `settings.json` is rendered into the runtime directory: the form fields first, then the
-free-form `config` setting merged over them, then host and port forced back to what mailroom
-said. Before the merge **every secret-bearing key is dropped from `config`**
-(`server.controlToken`, `twitch.eventsub.clientSecret` and `channels[].refreshToken`,
-`youtube.apiKey`, `integrations.callbackToken` and `subscribers[].token`,
-`channelPoints.overlayToken`): mailroom's dashboard shows settings to everybody who may open
-it. Secrets reach multichat as environment variables, each one only when its secret is set
-(an empty variable would override the settings file with `""`):
+free-form `config` setting merged over them, then host, port and the form's EventSub block
+forced back. Before the merge **every secret-bearing key is dropped from `config`**
+(`server.controlToken`, `youtube.apiKey`, `integrations.callbackToken` and
+`subscribers[].token`, `channelPoints.overlayToken`, and `twitch.eventsub` as a whole, which
+holds the client secret and the refresh tokens): mailroom's dashboard shows settings to
+everybody who may open it. Secrets reach multichat as environment variables, each one only
+when its secret is set (an empty variable would override the settings file with `""`):
 
 | Secret | Variable |
 | --- | --- |
@@ -250,10 +267,18 @@ names what is missing) when one or two of the three settings are set, when one o
 the secrets are saved while the three are empty, and when the broadcaster id is not an id (it
 names files in the state directory). A multichat that came up with half of that would answer
 its health URL and show no alert. All three settings without the secrets do start: multichat
-then says in its log that it skips EventSub. `config` is merged over the generated
-`twitch.eventsub` (more `channels`, for example); it is not a second way to switch EventSub
-on: the client secret reaches multichat only from the `twitch-client-secret` secret, and that
-secret is refused while the three settings are empty.
+then says in its log that it skips EventSub.
+
+**EventSub listens on the one channel the form names.** A `twitch.eventsub` block in
+`config` is not used: not its client id, not its channels. A channel list from `config` would
+replace the form's channel (a merge replaces a list), and no channel that comes from `config`
+can be given a token: its `refreshToken` is dropped with the other secrets, and the one
+`twitch-refresh-token` secret is the seed of the form's broadcaster id. The plugin would read
+"running" and show no alert. So the block is left out, and the plugin's log says so once per
+start (`config: the twitch.eventsub block is not used. …`), also when the three settings are
+empty: `config` is not a second way to switch EventSub on. The rest of `config.twitch` is
+merged as usual (a `twitch.channels` list there replaces the form's chat channels). More than
+one EventSub channel is not possible in this version.
 
 A YouTube key set on the box with `multichat set-youtube-key` wins over the
 `youtube-api-key` secret: multichat keeps it in its state directory and reads that first.
@@ -300,7 +325,9 @@ their own, so the compiled binary and its denort download are not in the plugin'
 ## Add a plugin
 
 1. Add its entry to `catalogue.nix`: a new `id`, an `attr` of `mailroom-plugin-<id>`, a port
-   and overlay names no other entry uses. Keep the file pure. Mark what a first install does
+   and overlay names no other entry uses. Keep the file pure. Its `version` is
+   `lockedVersion "<input>" "<upstream version>"` for an app from a flake input named like
+   the plugin, `countedVersion` for one in this repository. Mark what a first install does
    not need `advanced`. Choose the overlay names for good and record them in
    `tests/released-overlays.json`: **an overlay's `name` is its identity in OBS, and renaming
    one in a later version deletes the operator's layout for it.**
@@ -324,6 +351,7 @@ their own, so the compiled binary and its denort download are not in the plugin'
 # the catalogue: mailroom's rules, the packages, the versions
 nix build .#checks.x86_64-linux.mailroom-plugins-catalogue -L
 nix build .#checks.x86_64-linux.mailroom-plugins-pure -L
+nix build .#checks.x86_64-linux.mailroom-plugins-versions -L
 
 # one plugin through the contract, in the build sandbox (loopback only)
 nix build .#checks.x86_64-linux.mailroom-plugin-multichat-contract -L
@@ -333,9 +361,21 @@ nix build .#mailroom-plugin-multichat
 bash flakes/mailroom-plugins/tests/contract.sh ./result      # needs bash, coreutils, grep, jq, curl
 bash flakes/mailroom-plugins/tests/multichat.sh ./result
 
-# the rules alone, while editing catalogue.nix (prints one line per problem)
+# the rules alone, while editing catalogue.nix (each prints one line per problem)
 nix eval --json .#.mailroomPlugins | jq -r -f flakes/mailroom-plugins/tests/catalogue.jq
+nix-instantiate --eval --strict --json -E \
+  'import ./flakes/mailroom-plugins/tests/numbers.nix (import ./flakes/mailroom-plugins/catalogue.nix)'
+
+# what the versions follow, without a build (needs nix-instantiate and jq)
+bash flakes/mailroom-plugins/tests/versions.sh .
 ```
+
+`catalogue.jq` is never looser than mailroom's validator, and stricter in a few places on
+purpose (its header lists them). One of them is a matter of measure: a `json` default may be
+32 KiB as mailroom writes it, with every character outside ASCII as an escape of 6 or 12
+bytes, and since jq and Python do not write every number alike, a number counts as 24 bytes
+there. A default of more than about 1300 numbers can therefore fail here while mailroom
+would take it.
 
 `contract.sh` starts the plugin the way mailroom's unit does: the contract's variables and
 nothing else in the environment, a `PATH` that does not exist, a settings file with the

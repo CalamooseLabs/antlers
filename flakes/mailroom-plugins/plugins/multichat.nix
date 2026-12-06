@@ -109,14 +109,29 @@ in
       # ---- settings.json ----
       # Generated from the form fields, then the free-form `config` object is
       # merged over it (jq's `*`: objects merge key by key, anything else is
-      # replaced, so a `channels` list in `config` replaces the generated one).
+      # replaced, so a `twitch.channels` list in `config` replaces the one of
+      # the form).
       #
       # Before the merge every secret-bearing key is taken OUT of `config`: the
       # dashboard shows settings to everybody who may open it, and multichat
       # would otherwise take a token from there. Secrets have their own files.
       #
+      # `twitch.eventsub` is taken out as a whole: EventSub listens on the ONE
+      # channel the three form fields name, under the client id they name. A
+      # block from `config` would replace that channel (a list is replaced, not
+      # merged) or the client id, and nothing here could make it work: the
+      # refresh token of a channel in `config` is dropped with the other
+      # secrets, the one `twitch-refresh-token` secret is the seed of the
+      # form's channel, and the client secret belongs to the form's client id.
+      # The result would be a plugin that reads "running" and shows no alert,
+      # which is what the check above refuses in its other forms. That a block
+      # was left out is said in the log, once per start, after the last thing
+      # that can still refuse (a refusal is one line).
+      #
       # After the merge host and port are forced back: where the plugin listens
       # is mailroom's decision (PORT and HOST below override the file as well).
+      # The form's EventSub block is put in at the same point, so it is what
+      # settings.json holds whatever `config` carried under `twitch`.
       settings_file="$MAILROOM_PLUGIN_RUNTIME/settings.json"
       render "$settings_file" --arg host "$MAILROOM_PLUGIN_HOST" --argjson port "$MAILROOM_PLUGIN_PORT" \
         --arg client "$client" --arg login "$login" --arg broadcaster "$broadcaster" '
@@ -130,25 +145,32 @@ in
         | (if ($s.config | type) == "object" then $s.config
            else error("mailroom-plugin: setting config must be a JSON object") end
            | at("server"; drop("controlToken"))
-           | at("twitch"; at("eventsub"; drop("clientSecret") | at("channels"; each(drop("refreshToken")))))
+           | at("twitch"; drop("eventsub"))
            | at("youtube"; drop("apiKey"))
            | at("integrations"; drop("callbackToken") | at("subscribers"; each(drop("token"))))
            | at("channelPoints"; drop("overlayToken"))) as $config
         | {
             server: {host: $host, port: $port, controlAccess: $s.controlAccess},
-            twitch: (
-              {channels: ($s.twitchChannels | texts)}
-              + (if $client != ""
-                 then {eventsub: {clientId: $client, channels: [{login: $login, broadcasterId: $broadcaster}]}}
-                 else {} end)
-            ),
+            twitch: {channels: ($s.twitchChannels | texts)},
             youtube: {
               channels: ($s.youtubeChannels | texts | map(if startswith("@") then {handle: .} else {channelId: .} end))
             }
           }
         | . * $config
         | .server = ((.server | if type == "object" then . else {} end) + {host: $host, port: $port})
+        | if $client != ""
+          then .twitch = ((.twitch | if type == "object" then . else {} end)
+                          + {eventsub: {clientId: $client, channels: [{login: $login, broadcasterId: $broadcaster}]}})
+          else . end
       ' "$PLUGIN_SETTINGS"
+      # (`config` is an object here: the filter above refused anything else.)
+      if [ "$(setting '.config.twitch | type == "object" and has("eventsub")')" = true ]; then
+        if [ -n "$client" ]; then
+          log "config: the twitch.eventsub block is not used. EventSub listens on the one channel the settings twitchClientId, twitchLogin and twitchBroadcasterId name"
+        else
+          log "config: the twitch.eventsub block is not used. EventSub is switched on by the settings twitchClientId, twitchLogin and twitchBroadcasterId, which are empty: there will be no alerts"
+        fi
+      fi
 
       # ---- secrets ----
       # multichat reads its secrets from the environment only. Each variable is

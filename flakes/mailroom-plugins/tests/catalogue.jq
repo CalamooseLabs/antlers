@@ -25,9 +25,11 @@
 #
 # Not covered here, and done by the `mailroom-plugins-catalogue` check of the
 # root flake, which has Nix and the flake's inputs at hand:
-#   - a whole number written with a decimal point (port = 8081.0). mailroom
-#     reads that as a float and refuses it where a whole number belongs; to jq
-#     8081.0 and 8081 are the same number. The check asks Nix (`isFloat`).
+#   - how a number is written: a whole number with a decimal point
+#     (port = 8081.0), which mailroom refuses where a whole number belongs,
+#     and a whole number beyond 2^53 in a setting's default, min or max, which
+#     it refuses everywhere. To jq 8081.0 and 8081 are the same number, and so
+#     are 2^53 and 2^53 + 1. Those two rules are tests/numbers.nix.
 #   - whether a `version` matches what the package builds, whether a package
 #     exists for every `attr`, and that no overlay was renamed.
 
@@ -65,8 +67,25 @@ def unknown($known): (keys - $known)[] | "has the key \"\(.)\", which mailroom d
 # Every string anywhere in the manifest, with a readable location.
 def strings: paths(type == "string") as $p | {at: ($p | map(tostring) | join(".")), value: getpath($p)};
 
+# json_size: the bytes of a JSON value the way MAILROOM counts them for a json
+# setting (check_value: Python's json.dumps without spaces and with its
+# default ensure_ascii), not the way jq writes it:
+#   - every character outside ASCII is written as an escape there: 6 bytes
+#     (\uXXXX), or 12 for one beyond U+FFFF (a surrogate pair). As UTF-8 those
+#     are 2 to 4 bytes, so a text of 7000 times "é" is 14 KiB to jq and 42 KiB
+#     to mailroom. (U+007F is an escape there too; jq 1.8 writes it as one
+#     already, an older jq as the character.)
+#   - jq and Python do not write every number alike (1e15 is "1E+15" to jq 1.8
+#     and "1000000000000000.0" to Python). Python never needs more than 24
+#     characters for a number mailroom takes, so each number counts as 24 here
+#     when jq wrote it shorter: never under mailroom's count, and over it by
+#     at most 23 bytes per number.
+def json_size:
+  (tojson | explode | map(if . > 65535 then 12 elif . > 126 then 6 else 1 end) | add)
+  + ([.. | numbers | 24 - (tojson | length) | select(. > 0)] | add // 0);
+
 # A default must be a value mailroom's check_value takes for the type. For
-# json: at most 32 KiB serialised and nested at most 32 deep.
+# json: at most 32 KiB as mailroom serialises it and nested at most 32 deep.
 def default_fits($f):
   if $f.type == "string" then is_string and length <= 2000
   elif $f.type == "number" then
@@ -74,7 +93,7 @@ def default_fits($f):
   elif $f.type == "boolean" then is_bool
   elif $f.type == "select" then . as $v | is_string and any($f.options[]?; . == $v)
   elif $f.type == "list" then type == "array" and length <= 200 and all(.[]; is_string and length <= 500)
-  elif $f.type == "json" then (tojson | utf8bytelength) <= 32768 and ([paths | length] | max // 0) <= 32
+  elif $f.type == "json" then json_size <= 32768 and ([paths | length] | max // 0) <= 32
   else false end;
 
 def setting_problems:

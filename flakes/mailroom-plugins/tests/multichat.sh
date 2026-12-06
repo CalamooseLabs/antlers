@@ -4,7 +4,8 @@
 # over them with every secret-bearing key dropped), secrets as environment
 # variables that exist only when the secret is set, state written through the
 # symlinked state directory, the refusal of an EventSub that is only partly
-# configured, the Twitch refresh-token seed, through the same cases as the
+# configured, a `twitch.eventsub` block in `config` that never replaces the
+# form's channel, the Twitch refresh-token seed, through the same cases as the
 # `twitch-seed` check of multichat's own flake, and two things the manifest's
 # texts promise: which fields a first install sees, and that a key set with
 # `multichat set-youtube-key` outranks the secret.
@@ -23,6 +24,8 @@ contract_init "$@"
 
 rendered() { jq -e "$@" "$RUNTIME/settings.json" >/dev/null || fail "settings.json is not as expected: $*"; }
 status() { curl --silent --fail "$BASE/api/status" | jq -e "$@" >/dev/null || fail "/api/status is not as expected: $*"; }
+# logged <count> <fixed text>: that many lines of the plugin's output hold it.
+logged() { [ "$(grep -cF -- "$2" "$CONTRACT_DIR/log" || true)" = "$1" ] || fail "expected $1 line(s) of the log to hold: $2"; }
 has_env() { [ "$(contract_env "$1" || true)" = "$2" ] || fail "the server's $1 is not what the contract says"; }
 no_env() { ! contract_env "$1" >/dev/null || fail "the server has $1 in its environment"; }
 
@@ -88,13 +91,16 @@ for pair in "${SECRET_VARS[@]}"; do has_env "${pair%%:*}" "value-of-${pair#*:}";
 rendered --argjson port "$CONTRACT_PORT" '
   .server == {host: "127.0.0.1", port: $port, controlAccess: "lan"}
   and .twitch.channels == ["ExampleChannel"]
-  and .twitch.eventsub == {clientId: "client-id", channels: [{login: "examplechannel", broadcasterId: "42"}]}
+  and .twitch.eventsub == {clientId: "client-id", channels: [{login: "formlogin", broadcasterId: "42"}]}
   and .youtube == {channels: [{handle: "@examplehandle"}, {channelId: "UCexample"}], dailyQuota: 8000}
   and .giveaway.enabled == true
   and .integrations == {subscribers: [{name: "chat-cards", adapter: "chat-cards", baseUrl: "http://127.0.0.1:8787",
                                        events: ["giveaway.turn.start"], packSize: 5}]}
   and .channelPoints == {enabled: false}'
 [ "$(stat -c %a "$RUNTIME/settings.json")" = 600 ] || fail "settings.json is readable by others"
+# (The fixture's config names a channel of its own under twitch.eventsub: the
+# form's is the one in settings.json, and the log says the block was left out.)
+logged 1 'config: the twitch.eventsub block is not used'
 
 # State goes through the symlink into the real directory, private files.
 curl --silent --fail --output /dev/null -X POST -H 'content-type: application/json' \
@@ -154,6 +160,10 @@ refused "EventSub: a broadcaster id that is a path" \
   'twitchBroadcasterId is not a Twitch user id' \
   twitch-refresh-token
 [ -z "$(find "$CONTRACT_DIR" -name '*escape*')" ] || fail "a file was written outside the state directory"
+# A block in `config` does not complete the set, and a refusal stays one line.
+refused "EventSub: half configured, with a block in config" \
+  '.twitchClientId = "client-id" | .config = {twitch: {eventsub: {clientId: "other", channels: [{login: "second", broadcasterId: "99"}]}}}' \
+  'EventSub is half configured: twitchLogin and twitchBroadcasterId are not set'
 # A secret of blanks is no secret: nothing to refuse.
 contract_fresh "EventSub: blank Twitch secrets without the fields"
 contract_secret twitch-client-secret $' \n'
@@ -162,8 +172,66 @@ contract_start
 contract_wait_healthy
 no_env TWITCH_CLIENT_SECRET
 rendered '.twitch | has("eventsub") | not'
+logged 0 'config: the twitch.eventsub block'
 contract_stop
-say "ok   multichat: EventSub runs from all three fields, and a part of the set is refused (8 cases, exit status 78, one line each)"
+say "ok   multichat: EventSub runs from all three fields, and a part of the set is refused (9 cases, exit status 78, one line each)"
+
+# ---- EventSub and `config` ----
+# EventSub listens on the ONE channel the form names, under the form's client
+# id. A twitch.eventsub block in `config` must not take that channel's place:
+# jq's `*` replaces a list, a channel that came from `config` has no token
+# (its refreshToken is dropped with the other secrets, and the one
+# twitch-refresh-token secret seeds the form's broadcaster id), and the
+# plugin would read "running" and show no alert. The block is left out, the
+# log says so once, and everything else of `config.twitch` is still merged.
+contract_fresh "EventSub: config names another channel"
+contract_settings '
+  .twitchClientId = "cid" | .twitchLogin = "first" | .twitchBroadcasterId = "42"
+  | .config = {twitch: {channels: ["fromconfig"],
+                        eventsub: {clientId: "other-client", clientSecret: "PLANTED-client-secret",
+                                   channels: [{login: "second", broadcasterId: "99", refreshToken: "PLANTED-refresh-token"}]}}}'
+contract_secret twitch-client-secret "value-of-twitch-client-secret"
+contract_secret twitch-refresh-token "SEED-FIRST"
+contract_start
+contract_wait_healthy
+rendered '.twitch == {channels: ["fromconfig"], eventsub: {clientId: "cid", channels: [{login: "first", broadcasterId: "42"}]}}'
+! grep -q PLANTED "$RUNTIME/settings.json" || fail "a secret from config.twitch.eventsub reached settings.json"
+# The seed belongs to the channel that is listened on, and multichat has a
+# token to start that channel from.
+[ "$(cat "$CONTRACT_DIR/state-real/twitch-refresh-42")" = SEED-FIRST ] || fail "the seed was not installed for the form's channel"
+has_env MULTICHAT_TWITCH_SEED_42 SEED-FIRST
+no_env MULTICHAT_TWITCH_SEED_99
+status '.twitch.eventsub.state == "on"
+  and (.twitch.eventsub.channels | length) == 1
+  and (.twitch.eventsub.channels[0] | .login == "first" and .broadcasterId == "42" and .token != "none")'
+logged 1 'config: the twitch.eventsub block is not used. EventSub listens on the one channel'
+! grep -q 'no refresh token' "$CONTRACT_DIR/log" || fail "multichat was handed a channel it has no refresh token for"
+contract_stop
+
+# Whatever `config` puts where `twitch` belongs, the form's block is what
+# settings.json holds.
+contract_fresh "EventSub: config.twitch is not an object"
+contract_settings '
+  .twitchClientId = "cid" | .twitchLogin = "first" | .twitchBroadcasterId = "42" | .config = {twitch: "not an object"}'
+contract_start
+contract_wait_healthy
+rendered '.twitch.eventsub == {clientId: "cid", channels: [{login: "first", broadcasterId: "42"}]}'
+logged 0 'config: the twitch.eventsub block'
+contract_stop
+
+# With the three fields empty a block in `config` switches nothing on (no
+# client secret can reach it: that secret is refused while the fields are
+# empty). It is left out as well, and the log says why there are no alerts.
+contract_fresh "EventSub: only config names a channel"
+contract_settings '.config = {twitch: {eventsub: {clientId: "other-client", channels: [{login: "second", broadcasterId: "99"}]}}}'
+contract_start
+contract_wait_healthy
+rendered '.twitch == {channels: []}'
+status '.twitch.eventsub.state == "off"'
+logged 1 'config: the twitch.eventsub block is not used. EventSub is switched on by the settings'
+[ -z "$(find "$CONTRACT_DIR/state-real" -maxdepth 1 -name 'twitch-refresh*')" ] || fail "a refresh token was written for a channel the form does not name"
+contract_stop
+say "ok   multichat: a twitch.eventsub block in config never replaces the form's channel or client id (3 cases, one log line)"
 
 # ---- refusals ----
 contract_fresh "config is not an object"

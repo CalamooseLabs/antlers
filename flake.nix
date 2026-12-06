@@ -137,6 +137,25 @@
       cobblemonOverlay = cobblemon-overlay;
     };
 
+    # The files flakes/mailroom-plugins/catalogue.nix READS, in the tree's
+    # layout and nothing beside them: flake.lock (the revisions in the
+    # versions) and the files it hashes into each version's last part (see
+    # `built` there). The `mailroom-plugins-pure` and `mailroom-plugins-versions`
+    # checks evaluate the catalogue from a copy of exactly this, with no store
+    # and no network, so a file it comes to read that is not listed here fails
+    # both until it is added on purpose (tests/versions.sh has the same list).
+    mailroomPluginSources = pkgs.lib.fileset.toSource {
+      root = ./.;
+      fileset = pkgs.lib.fileset.unions [
+        ./flake.lock
+        ./flakes/mailroom-plugins/catalogue.nix
+        ./flakes/mailroom-plugins/lib.nix
+        ./flakes/mailroom-plugins/default.nix
+        ./flakes/mailroom-plugins/plugins
+        ./flakes/cobblemon-overlay/package.nix
+      ];
+    };
+
     # One `mailroom-plugin-<id>-contract` check: the built plugin is started
     # the way mailroom's unit starts it (tests/contract.sh: the contract's
     # variables and nothing else, a symlinked state directory, a free loopback
@@ -184,7 +203,9 @@
     # on the stream box at every "Refresh list", and as long as it is pure that
     # fetches nothing but antlers itself (flake inputs are fetched lazily).
     # The file reads flake.lock, as text, for the revisions in the plugins'
-    # versions: that is a file of this flake and fetches nothing either.
+    # versions, and hashes the files a plugin package is built from for the
+    # last part of each version: those are files of this flake and fetch
+    # nothing either (`mailroomPluginSources` above lists them).
     # Read it with the LEADING DOT, `<flake>#.mailroomPlugins`: without it nix
     # first looks for packages.<system>.mailroomPlugins, which forces nixpkgs.
     # (`nix flake check` prints "unknown flake output" for it, as it does for
@@ -528,25 +549,32 @@
       # The catalogue mailroom reads, checked the way mailroom will judge it,
       # plus what only this flake can know:
       #   1. every manifest satisfies the rules of mailroomd's validator
-      #      (tests/catalogue.jq mirrors them), no whole number is written as a
-      #      float (jq cannot see that, Nix can), and the document stays under
-      #      mailroom's 512 KiB;
+      #      (tests/catalogue.jq mirrors them; tests/numbers.nix has the two
+      #      about how a number is written, which jq cannot see and Nix can: a
+      #      whole number written as a float, one beyond 2^53), and the
+      #      document stays under mailroom's 512 KiB;
       #   2. every `attr` names a package of this flake;
       #   3. each package's share/mailroom-plugin/manifest.json IS its catalogue
       #      entry;
-      #   4. each `version` is what the package is built from. For a plugin
-      #      whose app is a flake input, catalogue.nix reads the revision part
-      #      from flake.lock by itself; the upstream part is written by hand,
-      #      and this check says what to write when the input's package has
-      #      another version. mailroom offers "Update" only when a version
-      #      changes, so a stale one hides a new build from every installed
-      #      plugin;
+      #   4. the hand-written part of each `version` is what the package is
+      #      built from. For a plugin whose app is a flake input, catalogue.nix
+      #      reads the revision from flake.lock by itself; the upstream version
+      #      is written by hand, and this check says what to write when the
+      #      input's package has another one. For cobblemon-overlay it says
+      #      when the counter has to go up. mailroom offers "Update" only when
+      #      a version changes, so a stale one hides a new build from every
+      #      installed plugin. (The last part of a version, ".<built>", is
+      #      computed; `mailroom-plugins-versions` below tests what it follows.);
       #   5. no overlay was renamed or dropped (tests/released-overlays.json):
       #      an overlay's name is its identity in OBS, and mailroom deletes the
-      #      operator's layout for a name that disappears.
+      #      operator's layout for a name that disappears;
+      #   6. the rules of 1. report mistakes planted for them: the cases
+      #      mailroom refuses and a looser rule would let through.
       mailroom-plugins-catalogue = let
-        inherit (pkgs) lib;
         inherit (mailroom-plugins) byId packages;
+        # tests/numbers.nix: the catalogue -> one line per number that is
+        # written in a way mailroom refuses.
+        numberProblems = import ./flakes/mailroom-plugins/tests/numbers.nix;
         # What the version of a plugin from a flake input is made of: the
         # version of the input's package, and the 7 characters of the revision
         # the input is evaluated at (null for one without a revision: a `path:`
@@ -558,23 +586,60 @@
             then builtins.substring 0 7 input.rev
             else null;
         };
-        # Whole numbers written as floats (port = 8081.0). Nix prints such a
-        # value as "8081.0"; mailroom reads a float and refuses it where a whole
-        # number belongs (schema, api, port, an overlay's width and height),
-        # while to jq 8081.0 and 8081 are one number. A value of another type
-        # altogether is catalogue.jq's to report.
-        floats = let
-          whole = what: value: lib.optional (builtins.isFloat value) "${what} is written with a decimal point: mailroom takes a whole number there";
-        in
-          whole "schema" (self.mailroomPlugins.schema or null)
-          ++ lib.concatLists (lib.mapAttrsToList (id: manifest:
-            whole "${id}: api" (manifest.api or null)
-            ++ whole "${id}: port" (manifest.port or null)
-            ++ lib.concatMap (overlay:
-              whole "${id}: overlay ${overlay.name or "?"}: width" (overlay.width or null)
-              ++ whole "${id}: overlay ${overlay.name or "?"}: height" (overlay.height or null))
-            (lib.filter builtins.isAttrs (lib.toList (manifest.overlays or []))))
-          (lib.filterAttrs (_: builtins.isAttrs) self.mailroomPlugins.plugins));
+        # A catalogue with one mistake of each kind numbers.nix is there to
+        # report, and beside each the nearest value that is sound: the rules
+        # must report exactly the former (step 6).
+        plantedNumbers = numberProblems {
+          schema = 1;
+          plugins.planted = {
+            api = 1;
+            port = 8081.0;
+            overlays = [
+              {
+                name = "wide";
+                width = 350.0;
+                height = 475;
+              }
+            ];
+            settings = [
+              {
+                key = "pastDefault";
+                type = "number";
+                default = 9007199254740993;
+              }
+              {
+                key = "pastMin";
+                type = "number";
+                default = 0;
+                min = -9007199254740993;
+              }
+              {
+                key = "pastMax";
+                type = "number";
+                default = 0;
+                max = 9007199254740993;
+              }
+              {
+                key = "pastInside";
+                type = "json";
+                default = {list = [{number = 9007199254740993;}];};
+              }
+              # Sound: 2^53 itself, and a float of any size.
+              {
+                key = "sound";
+                type = "number";
+                default = 9007199254740992;
+                min = -9007199254740992;
+                max = 1.0e300;
+              }
+              {
+                key = "soundInside";
+                type = "json";
+                default = {list = [9007199254740992 1.0e300];};
+              }
+            ];
+          };
+        };
       in
         pkgs.runCommand "mailroom-plugins-catalogue" {
           nativeBuildInputs = [pkgs.jq];
@@ -582,7 +647,8 @@
           catalogue = builtins.toJSON self.mailroomPlugins;
           passAsFile = ["catalogue"];
           rules = ./flakes/mailroom-plugins/tests/catalogue.jq;
-          floats = builtins.toJSON floats;
+          numbers = builtins.toJSON (numberProblems self.mailroomPlugins);
+          plantedNumbers = builtins.toJSON plantedNumbers;
           # id -> the built package's manifest, or null when no package of this
           # flake carries the entry's `attr`.
           manifests = builtins.toJSON (builtins.mapAttrs (_: manifest:
@@ -616,7 +682,7 @@
           done < <(jq -r -f "$rules" "$cataloguePath")
           while IFS= read -r line; do
             problem "$line"
-          done < <(jq -r '.[]' <<<"$floats")
+          done < <(jq -r '.[]' <<<"$numbers")
           size=$(wc -c <"$cataloguePath")
           [ "$size" -le 524288 ] || problem "the catalogue is $size bytes as JSON, mailroom reads at most 524288"
 
@@ -636,33 +702,42 @@
             fi
           done
 
-          # 4. versions. "<upstream version>+<revision>": the first part is
-          # written by hand in catalogue.nix, the second it reads from
-          # flake.lock.
+          # 4. versions. "<written>+<revision or counter>.<built>": the first
+          # part is written by hand in catalogue.nix, the revision it reads
+          # from flake.lock, the counter is written by hand, and the last part
+          # it computes from the files the package is built from.
+          # version_parts <version>: sets `written` and `middle`; fails for a
+          # version of another shape.
+          version_parts() {
+            [[ "$1" =~ ^(.+)\+([0-9A-Za-z_-]+)\.[0-9a-f]{6}$ ]] || return 1
+            written="''${BASH_REMATCH[1]}"
+            middle="''${BASH_REMATCH[2]}"
+          }
           for id in $(jq -r 'keys[]' <<<"$versions"); do
             have=$(jq -r --arg id "$id" '.plugins[$id].version' "$cataloguePath")
             upstream=$(jq -r --arg id "$id" '.[$id].upstream' <<<"$versions")
             rev=$(jq -r --arg id "$id" '.[$id].rev // ""' <<<"$versions")
-            if [ "''${have%%+*}" != "$upstream" ] || [ "$have" = "''${have#*+}" ]; then
+            if ! version_parts "$have"; then
+              problem "$id: version is \"$have\", not \"<upstream version>+<revision>.<built>\": write version = lockedVersion \"$id\" \"$upstream\"; in flakes/mailroom-plugins/catalogue.nix"
+            elif [ "$written" != "$upstream" ]; then
               problem "$id: version is \"$have\" but the locked input's package is version \"$upstream\": write version = lockedVersion \"$id\" \"$upstream\"; in flakes/mailroom-plugins/catalogue.nix"
-            elif [ "''${have#*+}" = unlocked ]; then
+            elif [ "$middle" = unlocked ]; then
               problem "$id: flake.lock does not lock the input $id to a revision (a path: input?), so its version reads \"$have\": lock it to a revision before this is pushed"
             elif [ -z "$rev" ]; then
               echo "note: the $id input has no revision (a path: override?), the revision part of \"$have\" is not checked"
-            elif [ "''${have#*+}" != "$rev" ]; then
+            elif [ "$middle" != "$rev" ]; then
               problem "$id: version is \"$have\" (the revision flake.lock holds), but the input is evaluated at revision $rev. With an --override-input that is expected, and the package is not what the catalogue says; without one, lockedVersion in flakes/mailroom-plugins/catalogue.nix reads the wrong lock node"
             fi
           done
 
           have=$(jq -r '.plugins["cobblemon-overlay"].version' "$cataloguePath")
           package=$(jq -r .package <<<"$cobblemon")
-          counter=''${have#"$package+"}
-          if [ "$counter" = "$have" ] || ! [[ "$counter" =~ ^[1-9][0-9]*$ ]]; then
-            problem "cobblemon-overlay: version is \"$have\", it must be \"$package+<counter>\" (the version of flakes/cobblemon-overlay/package.nix, then a whole number)"
-          elif [ "$(jq -r .released.version <<<"$cobblemon")" != "$have" ]; then
-            problem "cobblemon-overlay: catalogue.nix says version \"$have\", \`released.version\` in flakes/mailroom-plugins/plugins/cobblemon-overlay.nix says \"$(jq -r .released.version <<<"$cobblemon")\": they move together"
+          if ! version_parts "$have" || [ "$written" != "$package" ] || ! [[ "$middle" =~ ^[1-9][0-9]*$ ]]; then
+            problem "cobblemon-overlay: version is \"$have\", not \"$package+<counter>.<built>\" (the version of flakes/cobblemon-overlay/package.nix, a whole number, the part catalogue.nix computes): write version = countedVersion \"cobblemon-overlay\" \"$package+<counter>\" [../cobblemon-overlay/package.nix]; in flakes/mailroom-plugins/catalogue.nix"
+          elif [ "$(jq -r .released.version <<<"$cobblemon")" != "$written+$middle" ]; then
+            problem "cobblemon-overlay: catalogue.nix says \"$written+$middle\", \`released.version\` in flakes/mailroom-plugins/plugins/cobblemon-overlay.nix says \"$(jq -r .released.version <<<"$cobblemon")\": they move together"
           elif ! jq -e '.released.app == .current.app and .released.sprites == .current.sprites' <<<"$cobblemon" >/dev/null; then
-            problem "cobblemon-overlay: flakes/cobblemon-overlay/app/src or sprites changed since version \"$have\" was given. Raise the counter: write version = \"$package+$((counter + 1))\"; in flakes/mailroom-plugins/catalogue.nix, and in plugins/cobblemon-overlay.nix: released = { version = \"$package+$((counter + 1))\"; app = \"$(jq -r .current.app <<<"$cobblemon")\"; sprites = \"$(jq -r .current.sprites <<<"$cobblemon")\"; };"
+            problem "cobblemon-overlay: flakes/cobblemon-overlay/app/src or sprites changed since \"$written+$middle\" was given. Raise the counter: write \"$package+$((middle + 1))\" for \"$written+$middle\" in flakes/mailroom-plugins/catalogue.nix, and in plugins/cobblemon-overlay.nix: released = { version = \"$package+$((middle + 1))\"; app = \"$(jq -r .current.app <<<"$cobblemon")\"; sprites = \"$(jq -r .current.sprites <<<"$cobblemon")\"; };"
           fi
 
           # 5. overlay names. mailroom keeps the operator's position, size and
@@ -681,6 +756,53 @@
               | "\($id): the overlay \"\($new)\" is new: add it to flakes/mailroom-plugins/tests/released-overlays.json, so that a later rename is noticed"
           ' "$cataloguePath")
 
+          # 6. the rules of step 1, against planted mistakes. A rule that is
+          # looser than mailroom's shows only on the stream box, as a plugin
+          # that is gone from the list, so the cases where a plausible rule
+          # would be looser are pinned here: each "reported" value is one
+          # mailroom's validator turns down, each "sound" one its neighbour
+          # that mailroom takes.
+          if ! jq -e '
+            length == 6
+            and any(.[]; startswith("planted: port is written with a decimal point"))
+            and any(.[]; startswith("planted: overlay wide: width is written with a decimal point"))
+            and any(.[]; startswith("planted: setting pastDefault: default is a whole number beyond 2^53"))
+            and any(.[]; startswith("planted: setting pastMin: min is a whole number beyond 2^53"))
+            and any(.[]; startswith("planted: setting pastMax: max is a whole number beyond 2^53"))
+            and any(.[]; startswith("planted: setting pastInside: default holds a whole number beyond 2^53"))
+          ' <<<"$plantedNumbers" >/dev/null; then
+            problem "tests/numbers.nix does not report exactly the six planted mistakes. It says: $(jq -c . <<<"$plantedNumbers")"
+          fi
+          # with_default <jq expression>: the problems catalogue.jq has with
+          # the catalogue when a plugin gains a json setting of that default,
+          # without the ones the catalogue has by itself (step 1 said those).
+          own="$(jq -r -f "$rules" "$cataloguePath")"
+          with_default() {
+            jq --argjson default "$(jq -n "$1")" '
+              (.plugins | keys[0]) as $id
+              | .plugins[$id].settings += [{key: "planted", label: "Planted", type: "json", default: $default, help: "",
+                                            required: false, advanced: false, placeholder: "", options: null, min: null, max: null}]
+            ' "$cataloguePath" | jq -r -f "$rules" | jq -R -r --arg own "$own" 'select(IN($own | split("\n")[]) | not)'
+          }
+          reported() {
+            [ -n "$(with_default "$2")" ] || problem "tests/catalogue.jq lets through $1"
+          }
+          sound() {
+            local said
+            said="$(with_default "$2")"
+            [ -z "$said" ] || problem "tests/catalogue.jq refuses $1: $said"
+          }
+          # mailroom measures a json default as Python writes it: every
+          # character outside ASCII as an escape of 6 or 12 bytes.
+          reported "a json default of 42 KiB as mailroom writes it (7000 times U+00E9, 14 KiB as UTF-8)" '{text: ("é" * 7000)}'
+          reported "a json default of 36 KiB as mailroom writes it (3000 characters beyond U+FFFF, 12 KiB as UTF-8)" '{text: ("😀" * 3000)}'
+          reported "a json default of 34 KiB as mailroom writes it (1820 times the float 1e15: 5 characters to jq, 18 to Python)" '[range(1820) | 1e15]'
+          reported "a json default of 33 KiB of ASCII" '{text: ("x" * 33000)}'
+          sound "a json default of 30 KiB as mailroom writes it (5000 times U+00E9)" '{text: ("é" * 5000)}'
+          sound "a json default of 32 KiB of ASCII" '{text: ("x" * 32700)}'
+          reported "a json default nested 33 deep" 'reduce range(33) as $i (0; [.])'
+          sound "a json default nested 32 deep" 'reduce range(32) as $i (0; [.])'
+
           if [ "$problems" -gt 0 ]; then
             echo "mailroom-plugins-catalogue: $problems problem(s)" >&2
             exit 1
@@ -691,22 +813,23 @@
 
       # The purity guard. `mailroomPlugins` must evaluate without nixpkgs or any
       # other input (see the output's comment), and the way to lose that is an
-      # innocent edit to catalogue.nix: a `lib.` helper, an `import ../x.nix`.
-      # So the file is evaluated ALONE here: copied out of the tree, with an
-      # empty NIX_PATH, by a nix that has no store to fetch into and no network
-      # to fetch from. The one neighbour it gets is flake.lock, two directories
-      # up as in the tree: catalogue.nix reads the locked revisions from it, as
-      # text. `--strict --json` also refuses anything that is not data (a
-      # function left in the result). The outcome must equal the flake output.
+      # innocent edit to catalogue.nix: a `lib.` helper, an `import` of a file
+      # that takes pkgs. So the file is evaluated ALONE here: copied out of the
+      # tree, with an empty NIX_PATH, by a nix that has no store to fetch into
+      # and no network to fetch from. The neighbours it gets are the files it
+      # reads as bytes (`mailroomPluginSources` above: flake.lock for the
+      # locked revisions, and the files it hashes into the versions), where
+      # they are in the tree. `--strict --json` also refuses anything that is
+      # not data (a function left in the result). The outcome must equal the
+      # flake output.
       mailroom-plugins-pure =
         pkgs.runCommand "mailroom-plugins-pure" {
           nativeBuildInputs = [pkgs.jq];
           flakeOutput = builtins.toJSON self.mailroomPlugins;
           passAsFile = ["flakeOutput"];
         } ''
-          mkdir -p alone/flakes/mailroom-plugins
-          cp ${./flake.lock} alone/flake.lock
-          cp ${./flakes/mailroom-plugins/catalogue.nix} alone/flakes/mailroom-plugins/catalogue.nix
+          cp -r ${mailroomPluginSources} alone
+          chmod -R u+w alone
           export HOME="$TMPDIR/home" NIX_PATH=
           mkdir -p "$HOME"
           # By path, not through nativeBuildInputs: that would pull the `dev`
@@ -718,6 +841,27 @@
             echo "the mailroomPlugins output is not what catalogue.nix evaluates to on its own" >&2
             exit 1
           fi
+          touch $out
+        '';
+
+      # What a version follows. mailroom offers "Update" for an installed
+      # plugin only when its catalogue entry changed, so a version that stays
+      # while the package changes hides the new build from every box that has
+      # the plugin. tests/versions.sh changes, one at a time, each file and
+      # each lock entry a plugin package is built from, in a copy of the files
+      # the catalogue reads, and expects the versions of exactly the plugins
+      # built from it to move: an entry point moves its plugin, the prelude
+      # and nixpkgs move all of them, an input (and what it leads to in the
+      # lock) moves the plugin that wraps it. Evaluated like the purity guard,
+      # with no store and no network.
+      mailroom-plugins-versions =
+        pkgs.runCommand "mailroom-plugins-versions" {
+          nativeBuildInputs = [pkgs.jq];
+          NIX_INSTANTIATE = "${pkgs.nix}/bin/nix-instantiate";
+        } ''
+          export HOME="$TMPDIR/home" NIX_PATH=
+          mkdir -p "$HOME"
+          bash ${./flakes/mailroom-plugins/tests/versions.sh} ${mailroomPluginSources}
           touch $out
         '';
 

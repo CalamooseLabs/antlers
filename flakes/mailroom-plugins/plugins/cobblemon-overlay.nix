@@ -29,13 +29,15 @@
   fingerprint = path: builtins.head (builtins.match "${builtins.storeDir}/([0-9a-z]{32})-.*" (builtins.unsafeDiscardStringContext "${path}"));
 
   # The record behind the hand-kept counter of this plugin's catalogue version
-  # ("<package version>+<counter>"): the version and the sources it was given
-  # for. The `mailroom-plugins-catalogue` check compares it with the tree and,
-  # when the app or the sprites changed, says what to write here and in
-  # ../catalogue.nix. mailroom offers "Update" only when the version moves, so
-  # a change that kept the old version would never reach an installed plugin.
-  # (A change to THIS file needs the counter raised by hand: a file cannot
-  # hold its own fingerprint.)
+  # ("<package version>+<counter>.<built>"): the hand-written part and the
+  # sources it was given for. The `mailroom-plugins-catalogue` check compares
+  # it with the tree and, when the app or the sprites changed, says what to
+  # write here and in ../catalogue.nix. mailroom offers "Update" only when the
+  # version moves, so a change that kept the old version would never reach an
+  # installed plugin. The counter is for those two directories only: a change
+  # to THIS file, to ../lib.nix or to ../../cobblemon-overlay/package.nix
+  # moves the ".<built>" part, which ../catalogue.nix computes from their
+  # bytes.
   released = {
     version = "1.0.0+1";
     app = "skwlx9j4x9k9fx7w9pafymvfn6mqyh8z";
