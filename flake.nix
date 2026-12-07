@@ -865,6 +865,16 @@
           touch $out
         '';
 
+      # The prelude every entry point starts with (flakes/mailroom-plugins/lib.nix),
+      # where the three real plugins cannot show it: what follows a body that
+      # ends without `exec`ing a server (reported, exit status 78), and the two
+      # steps of tests/contract.sh that keep an entry point from handling
+      # SIGTERM itself, run against bodies that do. The bodies and the reasons
+      # are in tests/prelude.nix; `.cases` is what tests/prelude.sh takes.
+      mailroom-plugins-prelude = pkgs.callPackage ./flakes/mailroom-plugins/tests/prelude.nix {
+        inherit (mailroom-plugins) mkPlugin;
+      };
+
       # The three plugins, each driven through the contract on loopback.
       # multichat installs no SIGTERM handler in a minimal configuration, so
       # "ended" there means exit status 143; contract.sh accepts 0 and 143.

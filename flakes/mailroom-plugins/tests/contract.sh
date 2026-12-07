@@ -19,9 +19,14 @@
 #   - SIGTERM ends it within 10 s with exit status 0 or 143 (an app that
 #     installs no handler dies of the signal: also a clean end), and nothing
 #     listens on its port afterwards,
-# then SIGTERM in the first moments of a start, while the entry point is still
-# the shell that prepares the server (a Stop pressed right after Start): gone
-# with status 0 or 143 and without a line that blames the package,
+# then what a Stop pressed right after Start needs, while the entry point is
+# still the shell that prepares the server:
+#   - its script sets no trap, and held in the middle of its start it neither
+#     handles nor ignores SIGTERM and SIGHUP: bash acts on a signal it handles
+#     only between two commands, and one that arrives while it starts the
+#     server would be lost,
+#   - SIGTERM in the first moments of a start, at several offsets: gone with
+#     status 0 or 143 and without a line that blames the package,
 # and then what every entry point must refuse (exit status 78, one line): a
 # contract of another version, another plugin's id, a settings file that is not
 # JSON, a setting whose value does not fit its declared type.
@@ -323,13 +328,130 @@ contract_refusals() {
   say "ok   $PLUGIN_ID: refuses what is not its contract (exit status 78, one line each)"
 }
 
+# contract_no_trap: the entry point's script holds no `trap` command (looked
+# for at the start of a line, which is where the prelude had its own). The
+# reason is with contract_shell_signals below, which looks at a running entry
+# point but only up to the moment it holds it; this covers the lines after.
+contract_no_trap() {
+  local found
+  CONTRACT_SCENARIO="no trap in the entry point"
+  CONTRACT_DIR=""
+  if found="$(grep -nE '^[[:space:]]*trap([[:space:]]|$)' "$PLUGIN/bin/mailroom-plugin")"; then
+    fail "the entry point sets a trap (line ${found%%:*} of $PLUGIN/bin/mailroom-plugin). bash acts on a signal it handles only between two commands: a SIGTERM that arrives while it starts the server is lost, and the plugin runs on through its stop (see lib.nix)"
+  fi
+  say "ok   $PLUGIN_ID: the entry point sets no trap"
+}
+
+# contract_signal_mask <SigCgt|SigIgn>: the signals the plugin's main process
+# handles itself, or ignores, as a number (bit n-1 is signal n).
+contract_signal_mask() {
+  local name value
+  while read -r name value; do
+    if [ "$name" = "$1:" ]; then
+      say "$((16#$value))"
+      return 0
+    fi
+  done <"/proc/$CONTRACT_PID/status"
+  return 1
+}
+
+# contract_shell_signals: while the entry point is still the shell, SIGTERM
+# and SIGHUP have their default action: the shell neither handles nor ignores
+# them. Then, and only then, the kernel ends the process at whatever instant
+# the signal arrives.
+#
+# A shell that handles a signal (a trap for it, or an EXIT trap: bash then
+# handles every fatal signal in order to run it) only notes that it arrived
+# and acts between two commands. Two things follow. While it waits for a
+# command, the signal waits too. And a signal that arrives while bash starts
+# the server, after the last command and before the server has replaced the
+# shell, is noted and thrown away with the shell: the server never hears of
+# it, and the unit hangs in its stop until systemd kills it. No test can aim
+# at those few milliseconds every time, so this one holds the entry point in
+# the middle of its start and looks at what it handles.
+#
+# The hold: the prelude writes the checked settings through
+# <runtime>/plugin-settings.json.tmp (`render` in lib.nix) and renames that to
+# plugin-settings.json, which every `setting` call reads. Here the temporary
+# name is a FIFO that this script keeps open for reading AND writing. The
+# prelude's write goes into the pipe and the pipe gets the final name (once
+# it has, the shell is past everything the prelude sets up); the first
+# `setting` of the body then reads the pipe and waits for an end that does
+# not come while this script holds its writing end. So the entry point stays
+# the shell, in the middle of its body. An entry point that reads no setting
+# is not held; this then says so.
+#
+# SIGINT and SIGQUIT are left out. bash ignores SIGQUIT by itself, and this
+# script starts the plugin in the background, where a shell without job
+# control has both ignored from the start.
+contract_shell_signals() {
+  local shell pipe deadline caught ignored signal bit
+  contract_fresh "signals while the entry point is still the shell"
+  contract_generic_settings
+  shell="$(head -n 1 "$PLUGIN/bin/mailroom-plugin")"
+  shell="${shell#'#!'}"
+  shell="${shell%% *}"
+  [ -x "$shell" ] || fail "the entry point's first line names no interpreter ($shell)"
+  pipe="$CONTRACT_DIR/runtime/plugin-settings.json"
+  mkfifo -m 600 "$pipe.tmp"
+  contract_start
+  # Opened after the start, so that the plugin does not inherit the descriptor
+  # (its own copy of the writing end would outlive this test). Reading and
+  # writing: such an open of a FIFO does not wait for the other side.
+  exec 9<>"$pipe.tmp"
+  deadline=$((SECONDS + CONTRACT_START_TIMEOUT))
+  until [ -p "$pipe" ]; do
+    contract_alive "$CONTRACT_PID" || fail "the plugin ended before its prelude had written the settings"
+    [ "$SECONDS" -lt "$deadline" ] \
+      || fail "the prelude did not write the settings through ${pipe##*/}.tmp within $CONTRACT_START_TIMEOUT s (this step holds the entry point by that file: it moves with \`render\` in lib.nix)"
+    sleep 0.02
+  done
+  if ! caught="$(contract_signal_mask SigCgt)" || ! ignored="$(contract_signal_mask SigIgn)"; then
+    fail "the plugin ended while it was held, or /proc does not show what it handles"
+  fi
+  # Looked at AFTER the masks were read: the program only ever changes from
+  # the shell to the server, so the masks are the shell's.
+  [ "/proc/$CONTRACT_PID/exe" -ef "$shell" ] \
+    || fail "the entry point is not its shell any more, so it was not held: it read no setting after the prelude. This step cannot look at such a plugin"
+  for signal in TERM:15 HUP:1; do
+    bit=$((1 << (${signal#*:} - 1)))
+    if [ $((caught & bit)) -ne 0 ]; then
+      fail "while it is still the shell, the entry point handles SIG${signal%:*} itself (a trap). bash acts on such a signal only between two commands: one that arrives while it starts the server is lost, and the plugin runs on through its stop (see lib.nix)"
+    fi
+    if [ $((ignored & bit)) -ne 0 ]; then
+      fail "the entry point ignores SIG${signal%:*}, and the server it starts inherits that: the plugin could not be stopped"
+    fi
+  done
+  # And the signal does what the masks say: the shell is gone at once, of the
+  # signal, without a word. (The commands it was waiting for end when this
+  # script lets go of the pipe.)
+  kill -TERM "$CONTRACT_PID"
+  contract_wait_exit "$CONTRACT_STOP_TIMEOUT"
+  exec 9>&-
+  [ "$CONTRACT_STATUS" = 143 ] \
+    || fail "the entry point ended with status $CONTRACT_STATUS after a SIGTERM while it was still the shell (143 expected: ended by the signal)"
+  if grep -q 'ended without starting the server' "$CONTRACT_DIR/log"; then
+    fail "a SIGTERM during the start was reported as an entry point that starts no server"
+  fi
+  say "ok   $PLUGIN_ID: while it is still the shell the entry point leaves SIGTERM and SIGHUP alone (SIGTERM there -> 143)"
+}
+
 # contract_early_stops: SIGTERM a few milliseconds into a start, at several
 # offsets, so that some land while the entry point is still the shell of the
 # prelude and some after it became the server. Either way the plugin must be
 # gone with status 0 or 143, and its log must not hold the line the prelude
 # keeps for a body that ends without starting a server: a signal is not that
-# mistake. (bash runs an EXIT trap on a fatal signal too. Without the
-# prelude's signal handlers most of these starts leave the line.)
+# mistake. (What these offsets cannot do is aim at the moment the shell
+# becomes the server: that is contract_shell_signals.)
+#
+# Each offset has directories of its own (contract_fresh), and needs them. A
+# shell without a trap is ended at once and does not wait for the command it
+# was running: a `jq` or a `mv` of the prelude finishes by itself a moment
+# after the plugin's main process is gone. A next start in the same runtime
+# directory can lose the temporary file it has just written to that `mv`, and
+# end with status 1. (Seen with a script that restarted in place: 9 of 26500
+# starts. mailroom's unit starts a plugin again only when every process of
+# the start before is gone.)
 contract_early_stops() {
   local delay
   for delay in 0 0.005 0.01 0.02 0.03 0.05 0.08 0.12; do
@@ -354,6 +476,7 @@ contract_main() {
   local -a secrets=()
   local key
   contract_init "$@"
+  contract_no_trap
   mapfile -t secrets < <(jq -r '.secrets[].key' "$MANIFEST")
   contract_scenario "no secret"
   # A secrets directory that is not there at all is "no secret is set" too.
@@ -370,6 +493,7 @@ contract_main() {
       contract_scenario "only $key" "$key"
     done
   fi
+  contract_shell_signals
   contract_early_stops
   contract_refusals
   say "ok   $PLUGIN_ID: the contract holds"

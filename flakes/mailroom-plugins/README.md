@@ -19,6 +19,7 @@ plugin is installed, and runs it in a sandboxed systemd unit under a user of its
 | `default.nix` | Ties them together: `{ catalogue; packages; byId; mkPlugin; }` for the root flake. |
 | `tests/contract.sh` | Drives a built plugin through the contract on loopback. |
 | `tests/<id>.sh` | What only that plugin does (sources `contract.sh`). |
+| `tests/prelude.nix`, `tests/prelude.sh` | The prelude where the three plugins cannot show it: bodies that end without a server, and bodies that set a trap. |
 | `tests/catalogue.jq` | The rules a manifest must satisfy, mirroring mailroom's validator. |
 | `tests/numbers.nix` | The two of those rules that are about how a number is written, which jq cannot see. |
 | `tests/versions.sh` | Changes each thing a plugin package is built from and expects its version to move. |
@@ -81,7 +82,7 @@ its log. Any other failure is restarted with back-off.
 multichat = {
   id = "multichat";              # equal to the attribute name
   name = "Multichat"; summary = "…"; description = "…";
-  version = lockedVersion "multichat" "0.1.0";   # "0.1.0+17296ea.99b94a": mailroom offers "Update" when the entry differs from the installed one
+  version = lockedVersion "multichat" "0.1.0";   # "0.1.0+17296ea.798ef5": mailroom offers "Update" when the entry differs from the installed one
   homepage = "https://…";
   attr = "mailroom-plugin-multichat";   # the package of this flake that mailroom builds
   api = 1;
@@ -132,7 +133,7 @@ is that file imported directly, not something `default.nix` passes along.
 differs from the manifest it installed, and "Install" refuses a plugin that is installed
 already. A build that changed nothing else in the manifest reaches a box only through
 `version`, so a version has to change whenever what the package builds changes. Every version
-is `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.99b94a`:
+is `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.798ef5`:
 
 | Part | Plugins | Changes when |
 | --- | --- | --- |
@@ -210,10 +211,34 @@ fatal error. A secrets directory that does not exist reads as "no secret is set"
 
 `entry` must end by **`exec`ing the server**. systemd signals the unit's main process; a
 shell that started the server as a child would die of SIGTERM alone and leave the server
-running. A body that runs off its end is reported as a packaging mistake (78). A signal that
-arrives while the entry point is still the shell (a Stop pressed right after Start) is not:
-the prelude's handlers for TERM, INT, HUP and QUIT let the shell die of the signal, status
-143 for SIGTERM, without that line.
+running. A body that runs off its end is reported as a packaging mistake (78): the line
+`mkPlugin` puts after every body does that. An `exec` that fails, like any other failing
+command, ends the shell with its own status and is restarted. Not caught: a body that calls
+`exit 0` itself.
+
+**An entry point sets no trap**, neither the prelude nor a body. A Stop pressed right after
+Start, or the restart that follows a Save, reaches the entry point while it is still the
+shell, and must end it there and then. bash acts on a signal it handles itself only between
+two commands. One that arrives while bash starts the server (it has run its last command and
+has not been replaced yet) is noted and thrown away with the shell: the server starts and
+never hears of it, and the unit hangs in its stop until its time-out (15 s in mailroom's
+unit), is killed and ends as failed. An EXIT trap alone is enough for that, because bash then
+handles every fatal signal in order to run it. A prelude with such traps lost 2 to 5 of 1000
+SIGTERMs sent within 4 ms of its `exec`. Without a trap SIGTERM and SIGHUP keep their default
+action: the kernel ends the process at whatever instant, with the status of the signal (143
+for SIGTERM) and without a line in the log. What bash does with two other signals in every
+script stays: it ignores SIGQUIT, and a SIGINT is for the command it is waiting for.
+
+A shell that is ended like that does not wait for the command it was running. A `jq` or a
+`mv` of the prelude can be there a moment longer than the plugin's main process (measured
+with SIGTERM sent to the whole process group: in 10 to 101 of 3000 stops something of the
+group was still there when the main process had ended, and gone within 32 ms). Under
+mailroom's unit nothing follows from that: systemd signals every process of the unit and
+starts the plugin again only when all of them are gone. Whatever else starts an entry point
+twice in the same directories has to wait likewise, or the `mv` of the first start can take
+the temporary file the second has just written, and the second ends with status 1
+(`mv: cannot stat`). `tests/contract.sh` gives each start that it stops early directories
+of its own.
 
 Rules for an entry point:
 
@@ -333,7 +358,7 @@ their own, so the compiled binary and its denort download are not in the plugin'
    one in a later version deletes the operator's layout for it.**
 2. Write `plugins/<id>.nix`: a function of `{ mkPlugin, manifest, <the app>, … }` that
    returns `mkPlugin { id; inherit manifest; entry = …; }`. Translate the contract into
-   whatever the app takes, and `exec` it.
+   whatever the app takes, and `exec` it. Set no trap.
 3. Add it to `byId` in `default.nix`. If the app lives in another repository, add that as a
    flake input with `inputs.nixpkgs.follows = "nixpkgs"` and pass its package in from the
    root `flake.nix`.
@@ -342,7 +367,8 @@ their own, so the compiled binary and its denort download are not in the plugin'
    does. An empty `tests/<id>.sh` that sources `contract.sh` and calls `contract_init "$@"`
    is a valid start. If the plugin does not start from its defaults in every scenario of the
    generic run (no secret, every secret, each secret alone), give it a
-   `tests/fixtures/<id>-contract-settings.json`.
+   `tests/fixtures/<id>-contract-settings.json`. The generic run holds the entry point at
+   the first setting its body reads; a body that reads none fails that step, which says so.
 5. `git add` the new files, then build the checks below.
 
 ## Test a plugin locally
@@ -353,6 +379,9 @@ nix build .#checks.x86_64-linux.mailroom-plugins-catalogue -L
 nix build .#checks.x86_64-linux.mailroom-plugins-pure -L
 nix build .#checks.x86_64-linux.mailroom-plugins-versions -L
 
+# the prelude: the end of a body, and the signal steps against bodies that set a trap
+nix build .#checks.x86_64-linux.mailroom-plugins-prelude -L
+
 # one plugin through the contract, in the build sandbox (loopback only)
 nix build .#checks.x86_64-linux.mailroom-plugin-multichat-contract -L
 
@@ -360,6 +389,10 @@ nix build .#checks.x86_64-linux.mailroom-plugin-multichat-contract -L
 nix build .#mailroom-plugin-multichat
 bash flakes/mailroom-plugins/tests/contract.sh ./result      # needs bash, coreutils, grep, jq, curl
 bash flakes/mailroom-plugins/tests/multichat.sh ./result
+
+# the prelude's cases by hand
+nix build .#checks.x86_64-linux.mailroom-plugins-prelude.cases
+bash flakes/mailroom-plugins/tests/prelude.sh ./result
 
 # the rules alone, while editing catalogue.nix (each prints one line per problem)
 nix eval --json .#.mailroomPlugins | jq -r -f flakes/mailroom-plugins/tests/catalogue.jq
@@ -381,13 +414,26 @@ would take it.
 nothing else in the environment, a `PATH` that does not exist, a settings file with the
 manifest's defaults (plus `tests/fixtures/<id>-contract-settings.json` where a plugin has
 one: mock mode for chat-cards, the three EventSub fields for multichat), a state directory
-that is a symlink, a free loopback port. It runs once without secrets, once without the
+that is a symlink, a free loopback port. Before any start it looks at the script, which must
+hold no `trap` at the start of a line. It runs once without secrets, once without the
 secrets directory, once with every secret, once per secret alone, and each time waits for
 the health URL, fetches every overlay path and page without a token, sends SIGTERM and
 expects the plugin gone within 10 s with exit status 0 or 143 and nothing left listening.
-Then it sends SIGTERM in the first moments of a start (8 offsets up to 120 ms) and expects a
-quiet end, and checks the refusals every entry point shares. `CONTRACT_KEEP=1` leaves the
-scratch directories (settings, the plugin's log, its state) in `$TMPDIR` for a look.
+Then come the signals of a start. The entry point is held in the middle of its start (the
+file its settings are written through is a pipe that the test keeps open, so the first
+`setting` of the body waits), and while it is held it may neither handle nor ignore SIGTERM
+and SIGHUP, and a SIGTERM must end it with status 143. That step needs a body that reads a
+setting, and says so when one does not. Then SIGTERM is sent in the first moments of a start
+(8 offsets up to 120 ms) and a quiet end is expected. Last, the refusals every entry point
+shares. `CONTRACT_KEEP=1` leaves the scratch directories (settings, the plugin's log, its
+state) in `$TMPDIR` for a look.
+
+`prelude.sh` runs against entry points that `tests/prelude.nix` builds for it and that are
+no plugins: a body that runs off its end (78 and the one line, also without a last newline),
+an `exec` that fails (127) and a command that fails (its status, no line), a body that is
+right, and three with the mistake the two signal steps are there to find (an EXIT trap, a
+trap for SIGHUP that is not at the start of a line, an ignored SIGTERM), which the steps
+must turn down. The three plugins only ever show those steps passing.
 
 To start one by hand without the script, set the nine variables of the contract yourself:
 

@@ -78,9 +78,10 @@ and test one).
 - **`mkPlugin`** (`mailroom-plugins/lib.nix`) builds one from a manifest and the bash body
   that starts the app. Its shared prelude checks the contract, lays the settings over the
   manifest's defaults, and refuses to start (exit status 78, one line) when something is the
-  operator's to correct.
+  operator's to correct. An entry point sets no trap: a shell that handles SIGTERM itself can
+  lose one that arrives while it starts the server (`checks.<system>.mailroom-plugins-prelude`).
 - **Versions** in the catalogue decide whether mailroom offers "Update". A version is
-  `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.99b94a`. For
+  `<written>+<revision or counter>.<built>`, for example `0.1.0+17296ea.798ef5`. For
   multichat and chat-cards the catalogue reads the 7 characters of the locked revision from
   `flake.lock` as text, which keeps the file pure and moves the version with every
   `nix flake update multichat` (or `chat-cards`). `<built>` is computed too, from the files

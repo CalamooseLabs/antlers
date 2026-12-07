@@ -9,9 +9,12 @@
 # the catalogue and the installed manifest have ONE source and cannot drift.
 #
 # The entry point is a `writeShellApplication` (errexit, nounset, pipefail, and
-# shellcheck at build time) made of the prelude below plus the plugin's own
-# `entry`, which must end by `exec`ing the server. The prelude is the part every
-# plugin would otherwise repeat, and the part where a mistake is expensive:
+# shellcheck at build time) made of the prelude below, the plugin's own
+# `entry`, which must end by `exec`ing the server, and one last line that
+# reports a body which did not. Neither part sets a trap: a shell that handles
+# a signal can lose it while it starts the server (the prelude says how). The
+# prelude is the part every plugin would otherwise repeat, and the part where
+# a mistake is expensive:
 #
 #   * It checks what mailroom handed over (MAILROOM_PLUGIN_API, the id, host,
 #     port and the five paths) and refuses with ONE line and exit status 78
@@ -70,22 +73,36 @@
 
     # The body below must REPLACE this shell with the server (`exec`): systemd
     # signals the unit's main process, and a shell that merely waited for its
-    # child would swallow the SIGTERM. A body that runs off its end instead is
-    # a packaging mistake, reported as one. (An `exec` that succeeds never
-    # comes back here; one that fails leaves a status that is not 0.)
-    trap 'if [ "$?" -eq 0 ]; then log "the entry point ended without starting the server"; exit 78; fi' EXIT
-    # A signal that ends this shell BEFORE the server replaced it is not that
-    # mistake: a Stop or Restart pressed right after Start. bash runs the EXIT
-    # trap on a fatal signal too, with "$?" still 0, and would leave the line
-    # above in the plugin's log. So each handler drops the EXIT trap and
-    # itself, then sends the shell the same signal again: it dies OF the
-    # signal (status 143 for SIGTERM, which is how a stopped unit ends) and
-    # says nothing. `exec` puts the server back on the default handlers.
-    for plugin_signal in TERM INT HUP QUIT; do
-      # shellcheck disable=SC2064  # expanded now, on purpose: each handler names its own signal
-      trap "trap - EXIT $plugin_signal; kill -s $plugin_signal \$\$" "$plugin_signal"
-    done
-    unset plugin_signal
+    # child would swallow the SIGTERM.
+    #
+    # Until then a Stop or a Restart may arrive at any instant (pressed right
+    # after Start, or the restart that follows a Save), and it must end this
+    # shell there and then. That is why NOTHING here sets a trap, and why a
+    # body must not set one either. bash acts on a signal it handles itself
+    # only between two commands: its handler notes the signal and bash goes on
+    # with what it was doing. (Measured with bash 5.3: a SIGTERM sent to a
+    # shell with a trap for it, while it waits for a command, does nothing
+    # until that command has ended.) A SIGTERM that arrives while bash starts
+    # the server, in the moments it takes to expand the words of the `exec`
+    # line and to find the program, is noted and then thrown away with the
+    # shell that noted it. The server starts and never hears of it; the unit
+    # hangs in its stop until systemd's time-out, is killed and ends "failed".
+    # An EXIT trap alone does the same: to run it, bash handles every fatal
+    # signal itself. (An earlier version of this prelude had both, to report a
+    # body that ends without a server. Of the SIGTERMs sent within 4 ms of its
+    # `exec`, 2 to 5 in 1000 left the server running.)
+    #
+    # A shell without a trap leaves SIGTERM and SIGHUP at their default
+    # action: the kernel ends the process at whatever instant, the `exec`
+    # included, with the status of the signal (143 for SIGTERM, which is how a
+    # stopped unit ends) and without a line in the log. What bash does with
+    # two other signals in every script stays as it is: it ignores SIGQUIT,
+    # and a SIGINT is for the command it is waiting for. mailroom's unit stops
+    # a plugin with SIGTERM.
+    #
+    # tests/contract.sh holds an entry point in the middle of its start and
+    # looks at what it handles (contract_shell_signals); tests/prelude.sh runs
+    # that step against bodies that do set a trap.
 
     if [ "''${MAILROOM_PLUGIN_API:-}" != 1 ]; then
       die "MAILROOM_PLUGIN_API is \"''${MAILROOM_PLUGIN_API:-}\", this package speaks plugin API 1 (mailroom starts it, with the variables of the plugin contract)"
@@ -257,6 +274,19 @@
     # ---- the plugin's own entry point: must end with `exec <server>` ----
   '';
 
+  # What follows the body, as plain lines and not as an EXIT trap (see the
+  # prelude for what a trap costs).
+  ending = ''
+    # ---- reached only when the body above did not `exec` the server ----
+    # An `exec` that succeeds never comes back here. One that fails ends the
+    # shell with bash's own message and a status that is not 0, as does any
+    # other failing command (errexit). What is left is a body that ran off
+    # its end: a packaging mistake, reported as one and not restarted.
+    # (Not caught: a body that calls `exit 0` itself. Only a trap could see
+    # that, and a trap loses signals.)
+    die "the entry point ended without starting the server"
+  '';
+
   script = writeShellApplication {
     name = "mailroom-plugin";
     runtimeInputs = [coreutils gnugrep jq] ++ runtimeInputs;
@@ -264,8 +294,13 @@
     # handed to `render` are single-quoted so that the shell leaves jq's own
     # $variables alone. shellcheck knows that about `jq`, not about a function
     # that passes its arguments on to it.
-    excludeShellChecks = ["SC2016"];
-    text = prelude + entry;
+    # SC2329 ("this function is never invoked"): the prelude is a set of
+    # helpers, and no plugin calls every one of them. shellcheck says so only
+    # of a script whose every path ends in an `exit`, which the last line
+    # (`ending`) makes this one.
+    excludeShellChecks = ["SC2016" "SC2329"];
+    # (The "\n": a body whose last line has no newline must not run into it.)
+    text = prelude + entry + "\n" + ending;
   };
 in
   # A real directory with a real file in bin/, not a link into another store
