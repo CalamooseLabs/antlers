@@ -1,5 +1,46 @@
 {
   "nodes": {
+    "chat-cards": {
+      "inputs": {
+        "antlers": [],
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795276497,
+        "narHash": "sha256-WclEDG/gZf2fz8H0+zCHv1Hm18D7QIS4EKbJQDfwu7g=",
+        "owner": "The-Company-Inc-Nerds",
+        "repo": "chat-cards",
+        "rev": "0fc8e39495a9e1677f2ff6aa8e53cc888cdd9210",
+        "type": "github"
+      },
+      "original": {
+        "owner": "The-Company-Inc-Nerds",
+        "repo": "chat-cards",
+        "type": "github"
+      }
+    },
+    "multichat": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795276508,
+        "narHash": "sha256-6I+msf2B+CSnMnzQBtA9lkmqBOnDdF+TVef2gOiIDLI=",
+        "owner": "The-Company-Inc-Nerds",
+        "repo": "multichat",
+        "rev": "17296ea33f283912e5feee05b47a7f2784ef11de",
+        "type": "github"
+      },
+      "original": {
+        "owner": "The-Company-Inc-Nerds",
+        "repo": "multichat",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1781577229,
@@ -18,6 +59,8 @@
     },
     "root": {
       "inputs": {
+        "chat-cards": "chat-cards",
+        "multichat": "multichat",
         "nixpkgs": "nixpkgs"
       }
     }

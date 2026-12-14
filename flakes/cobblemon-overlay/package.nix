@@ -89,13 +89,52 @@
   # GAME FREAK (fan-work terms per ./sprites/LICENSE); pokesprite's own code/data are
   # MIT — thanks to msikma and the delta project. See ./sprites/README.md.
   spriteSrc = ./sprites;
+
+  # The installed sprite set as its OWN derivation: the gen 1–9 box icons keyed
+  # by slug (regional-form slugs like growlithe-hisui.png and gen-9 form slugs
+  # are included; ./sprites carries no female/ variant subdir — the overlay has
+  # no gender-based sprite selection), the parallel shiny/ set (sprites.ts reads
+  # it for the shiny variants), + the dex→slug map that backs the overlay's
+  # dex-number fallback. $out IS the sprite dir (what `spriteDir` points at).
+  #
+  # Split out of the main package so a consumer that runs the app with
+  # `deno run` (the mailroom plugin, flakes/mailroom-plugins) can serve the
+  # trimmed sprites WITHOUT pulling the compiled binary and its denort download
+  # into its closure. The main package copies this directory verbatim, so its
+  # own output is byte-for-byte what it was when these steps ran in its
+  # installPhase. Exposed as `passthru.sprites`.
+  sprites = stdenv.mkDerivation {
+    name = "cobblemon-overlay-sprites";
+    dontUnpack = true;
+    nativeBuildInputs = [imagemagick];
+    # PNGs and one JSON file: nothing for the fixup hooks to patch or strip.
+    dontFixup = true;
+    installPhase = ''
+      mkdir -p $out/shiny
+      cp ${spriteSrc}/regular/*.png $out/
+      cp ${spriteSrc}/shiny/*.png $out/shiny/
+      # Trim the large transparent margins the 68×56 pokesprite canvases carry
+      # around the actual art, so an icon's content box IS its art and the
+      # overlay pages can size sprite boxes to their housings (the graveyard
+      # plaque/plank). Done HERE, on the installed copies — the vendored ./sprites
+      # stay byte-identical. -strip + excluding the date/time PNG chunks keeps
+      # mogrify's output byte-stable across rebuilds (trim itself is deterministic
+      # for identical inputs). The shiny/ set gets the same trim.
+      chmod +w $out/*.png $out/shiny/*.png
+      mogrify -strip -define png:exclude-chunks=date,time -trim +repage \
+        $out/*.png
+      mogrify -strip -define png:exclude-chunks=date,time -trim +repage \
+        $out/shiny/*.png
+      cp ${spriteSrc}/pokemon.json $out/pokemon.json
+    '';
+  };
 in
   stdenv.mkDerivation {
     pname = "cobblemon-overlay";
     version = "1.0.0";
     inherit src;
 
-    nativeBuildInputs = [deno unzip imagemagick];
+    nativeBuildInputs = [deno unzip];
 
     # The compiled Deno binary is a prebuilt ELF; leave it unpatched/unstripped.
     dontAutoPatchELF = true;
@@ -133,29 +172,19 @@ in
     '';
 
     installPhase = ''
-      mkdir -p $out/bin $out/share/cobblemon-overlay/sprites/shiny
+      mkdir -p $out/bin $out/share/cobblemon-overlay
       install -m0755 cobblemon-overlay $out/bin/cobblemon-overlay
-      # gen 1–9 box icons, keyed by slug (regional-form slugs like growlithe-hisui.png
-      # and gen-9 form slugs are included; ./sprites carries no female/ variant subdir
-      # — the overlay has no gender-based sprite selection), the parallel shiny/ set
-      # (sprites.ts reads it for the shiny variants), + the dex→slug map that backs the
-      # overlay's dex-number fallback. module.nix defaults spriteDir to this dir.
-      cp ${spriteSrc}/regular/*.png $out/share/cobblemon-overlay/sprites/
-      cp ${spriteSrc}/shiny/*.png $out/share/cobblemon-overlay/sprites/shiny/
-      # Trim the large transparent margins the 68×56 pokesprite canvases carry
-      # around the actual art, so an icon's content box IS its art and the
-      # overlay pages can size sprite boxes to their housings (the graveyard
-      # plaque/plank). Done HERE, on the installed copies — the vendored ./sprites
-      # stay byte-identical. -strip + excluding the date/time PNG chunks keeps
-      # mogrify's output byte-stable across rebuilds (trim itself is deterministic
-      # for identical inputs). The shiny/ set gets the same trim.
-      chmod +w $out/share/cobblemon-overlay/sprites/*.png $out/share/cobblemon-overlay/sprites/shiny/*.png
-      mogrify -strip -define png:exclude-chunks=date,time -trim +repage \
-        $out/share/cobblemon-overlay/sprites/*.png
-      mogrify -strip -define png:exclude-chunks=date,time -trim +repage \
-        $out/share/cobblemon-overlay/sprites/shiny/*.png
-      cp ${spriteSrc}/pokemon.json $out/share/cobblemon-overlay/sprites/pokemon.json
+      # The trimmed box icons, the shiny/ set and the dex→slug map, copied from
+      # the `sprites` derivation above (module.nix defaults spriteDir to this
+      # dir). A copy, not a symlink: this output stays self-contained and
+      # byte-identical to what it was before the sprites became their own
+      # derivation. --no-preserve=mode: store files are read-only, and the
+      # fixup phase must be able to walk a writable tree.
+      cp -r --no-preserve=mode ${sprites} $out/share/cobblemon-overlay/sprites
     '';
+
+    # The sprite set alone, for consumers that do not want the compiled binary.
+    passthru = {inherit sprites;};
 
     meta = {
       description = "OBS stream-overlay web service for The Cobblemon Initiative (behind services.cobblemon-overlay)";

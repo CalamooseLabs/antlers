@@ -58,6 +58,13 @@ inputs.antlers.url = "github:CalamooseLabs/antlers";
 | `lanserver`    | `#lanserver`    | a Deno LAN command server (ships `nixosModules.lanserver`) |
 | `vibe`         | `#vibe`         | a Claude Code launcher with pinned model/effort/permissions + Remote Control (ships `nixosModules.vibe` → `programs.vibe`) — see [`flakes/vibe`](flakes/vibe/README.md) |
 | `vibe-server`  | `#vibe-server`  | the Deno web session-manager behind `services.vibe-server` (ships `nixosModules.vibe-server`) — see [`flakes/vibe-server`](flakes/vibe-server/README.md) |
+| `mailroom-plugin-multichat` | `#mailroom-plugin-multichat` | the multichat plugin for [mailroom](https://github.com/CalamooseLabs/mailroom): Twitch + YouTube chat, alerts and the giveaway reel — see [`flakes/mailroom-plugins`](flakes/mailroom-plugins/README.md) |
+| `mailroom-plugin-chat-cards` | `#mailroom-plugin-chat-cards` | the chat-cards plugin for mailroom: phone card scanner + pack-reveal overlay |
+| `mailroom-plugin-cobblemon-overlay` | `#mailroom-plugin-cobblemon-overlay` | the cobblemon-overlay plugin for mailroom: live overlays for The Cobblemon Initiative |
+
+The list of mailroom plugins itself is the flake output `mailroomPlugins` (pure data):
+`nix eval --json github:CalamooseLabs/antlers#.mailroomPlugins` — with the leading dot, so
+that nix does not look under `packages` first and fetch nixpkgs.
 
 ### You only pull what you name
 

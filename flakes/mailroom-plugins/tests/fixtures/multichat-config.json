@@ -1,0 +1,47 @@
+{
+  "server": {
+    "host": "0.0.0.0",
+    "port": 1,
+    "controlAccess": "lan",
+    "controlToken": "PLANTED-control-token"
+  },
+  "twitch": {
+    "eventsub": {
+      "clientSecret": "PLANTED-client-secret",
+      "channels": [
+        {
+          "login": "examplechannel",
+          "broadcasterId": "42",
+          "refreshToken": "PLANTED-refresh-token"
+        }
+      ]
+    }
+  },
+  "youtube": {
+    "apiKey": "PLANTED-youtube-key",
+    "dailyQuota": 8000
+  },
+  "giveaway": {
+    "enabled": true,
+    "channel": "examplechannel",
+    "requireFollow": false,
+    "replies": false
+  },
+  "integrations": {
+    "callbackToken": "PLANTED-callback-token",
+    "subscribers": [
+      {
+        "name": "chat-cards",
+        "adapter": "chat-cards",
+        "baseUrl": "http://127.0.0.1:8787",
+        "events": ["giveaway.turn.start"],
+        "packSize": 5,
+        "token": "PLANTED-subscriber-token"
+      }
+    ]
+  },
+  "channelPoints": {
+    "enabled": false,
+    "overlayToken": "PLANTED-overlay-token"
+  }
+}
