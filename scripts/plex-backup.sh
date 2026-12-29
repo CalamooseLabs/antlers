@@ -45,6 +45,36 @@ staging="$AUTO_DIR/.nixos-plex-$stamp.partial"
 rm -rf "$staging"
 mkdir -p "$staging"
 
+# Prints "ok" when every ordinary table is healthy, else what is wrong.
+# Table by table on purpose, because stock sqlite3 lacks two things that only
+# Plex's own SQLite has, and a plain `PRAGMA quick_check;` needs both, so it
+# fails on a healthy database:
+#   - the "collating" tokenizer of the search tables. Those are virtual tables and
+#     are skipped; their data lives in ordinary shadow tables, checked like the rest.
+#   - the sort orders (e.g. "icu_root") of some indexes. quick_check cannot open
+#     such a table, so every row of it is read instead. That finds damaged table
+#     pages; the table's indexes stay unchecked (they can be rebuilt from it).
+check_db() {
+  local tables check scan result
+  tables="$(sqlite3 "$1" "SELECT 'PRAGMA quick_check(' || quote(name) || ');' || char(9) || 'SELECT * FROM \"' || replace(name, '\"', '\"\"') || '\" NOT INDEXED;' FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL TABLE%';")" || return 1
+  if [ -z "$tables" ]; then
+    echo "no tables found"
+    return 1
+  fi
+  while IFS=$'\t' read -r check scan; do
+    result="$(sqlite3 -bail "$1" "$check" 2>&1)" || true
+    case "$result" in
+      ok) ;;
+      *"no such collation sequence"*) sqlite3 -bail "$1" "$scan" >/dev/null || return 1 ;;
+      *)
+        echo "$check $result"
+        return 1
+        ;;
+    esac
+  done <<<"$tables"
+  echo "ok"
+}
+
 expected=0
 saved=0
 for db in "${DATABASES[@]}"; do
@@ -56,7 +86,7 @@ for db in "${DATABASES[@]}"; do
     continue
   fi
 
-  check="$(sqlite3 "$staging/$db" 'PRAGMA quick_check;' 2>&1 || echo 'check-failed')"
+  check="$(check_db "$staging/$db" 2>&1 || echo 'check-failed')"
   if [ "$check" != "ok" ]; then
     echo "plex-backup: ERROR integrity check of $db snapshot failed: $check" >&2
     continue
